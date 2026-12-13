@@ -357,14 +357,14 @@ textarea.input { resize: vertical; min-height: 64px; }
   box-shadow: var(--shadow), inset 0 0 0 1px rgba(150, 120, 30, 0.2);
 }
 /* red margin line on full sheets */
-.panel, .catch, .login, .sheet { position: relative; padding-left: 52px !important; }
-.panel::after, .catch::after, .login::after, .sheet::after {
+.panel, .catch, .login { position: relative; padding-left: 52px !important; }
+.panel::after, .catch::after, .login::after {
   content: ""; position: absolute; top: 0; bottom: 0; left: 30px; width: 5px; pointer-events: none;
   border-left: 1.5px solid rgba(219, 68, 68, 0.6); border-right: 1.5px solid rgba(219, 68, 68, 0.6);
 }
 @media (max-width: 640px) {
-  .panel, .catch, .login, .sheet { padding-left: 38px !important; }
-  .panel::after, .catch::after, .login::after, .sheet::after { left: 18px; width: 4px; }
+  .panel, .catch, .login { padding-left: 38px !important; }
+  .panel::after, .catch::after, .login::after { left: 18px; width: 4px; }
 }
 
 .wordmark { background: none; border: 0; padding: 0; cursor: pointer; }
@@ -390,19 +390,13 @@ textarea.input { resize: vertical; min-height: 64px; }
 .corner.tl { top: 13px; left: 7px; }
 .corner.br { bottom: 13px; right: 7px; transform: rotate(180deg); }
 
-/* ---------------------------------------------------------------- home */
-.home {
-  width: min(1080px, 94vw); margin: 9vh auto 6vh;
-  display: grid; grid-template-columns: 1.1fr 1fr; gap: 22px; align-items: start;
-}
-.home-wide { grid-column: 1 / -1; margin: 0; }
-.home-col { display: grid; gap: 22px; }
-.sheet { padding: 22px 24px 20px; }
-.sheet h1 { font-family: var(--display); font-size: clamp(30px, 4.5vw, 42px); line-height: 1.05; margin: 0 0 6px; font-weight: 650; }
-.sheet h2 { font-family: var(--display); font-size: 24px; font-weight: 650; margin: 0 0 10px; }
-.sheet .btn-row { margin-top: 16px; }
-.hero { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: 24px; }
-.hero-text { max-width: 480px; }
+/* ---------------------------------------------------------------- home: one centered card, like the catch */
+.home-card { overflow: hidden; }
+.hero { display: flex; align-items: center; justify-content: space-between; gap: 18px; }
+.hero-text { min-width: 0; flex: 1; }
+.home-sec { border-top: 1px solid rgba(110, 85, 50, 0.2); margin-top: 18px; padding-top: 12px; min-width: 0; }
+.home-sec h2 { font-family: var(--display); font-size: 22px; font-weight: 650; margin: 0 0 6px; }
+.home-sec .btn-row { margin-top: 12px; }
 
 .ledger { list-style: none; margin: 0; padding: 0; }
 .ledger li { display: flex; align-items: center; gap: 10px; border-bottom: 1px solid rgba(110, 85, 50, 0.15); }
@@ -431,7 +425,7 @@ textarea.input { resize: vertical; min-height: 64px; }
 .mark.missing { color: var(--ink-soft); }
 .mark.error { color: var(--rust); }
 
-.fan { position: relative; width: 320px; height: 220px; flex: none; }
+.fan { position: relative; width: 250px; height: 200px; flex: none; }
 .pcard.mini {
   position: absolute; left: calc(50% - 60px); top: 4px; width: 120px; height: 168px;
   transform-origin: 50% 120%; padding: 34px 14px 14px;
@@ -452,8 +446,7 @@ textarea.input { resize: vertical; min-height: 64px; }
 }
 .fan-label { position: absolute; left: 0; right: 0; bottom: 0; margin: 0; text-align: center; font-family: var(--display); font-weight: 600; color: var(--ink-soft); }
 
-@media (max-width: 860px) {
-  .home { grid-template-columns: 1fr; margin-top: 70px; }
+@media (max-width: 700px) {
   .hero { flex-direction: column; align-items: stretch; }
   .fan { width: 100%; }
   .tally { grid-template-columns: repeat(3, 1fr); row-gap: 10px; }

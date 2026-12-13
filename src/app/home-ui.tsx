@@ -137,8 +137,8 @@ export function HomeScreen({
   const trophies = data?.trophies ?? [];
 
   return (
-    <div className="home">
-      <section className="sheet paper hero">
+    <section className="catch paper home-card">
+      <div className="hero">
         <div className="hero-text">
           <h1>Gone fishing</h1>
           <p className="sub">Bait a line with a few songs and a description. Keep or toss what bites, then reel in a playlist.</p>
@@ -154,7 +154,7 @@ export function HomeScreen({
           </div>
         </div>
         <div className="fan" aria-label="Recent trophies">
-          {[...trophies.slice(0, 5), ...Array<null>(Math.max(0, 3 - trophies.length)).fill(null)].map((t, i, all) => {
+          {[...Array<null>(Math.max(0, 3 - trophies.length)).fill(null), ...trophies.slice(0, 5).reverse()].map((t, i, all) => {
             const off = i - (all.length - 1) / 2;
             const idx = cardIndex(i, t ? `${t.artist}|${t.title}` : `back${i}`);
             return (
@@ -179,12 +179,11 @@ export function HomeScreen({
           })}
           <p className="fan-label">{trophies.length ? "Latest trophies" : "Trophies land here"}</p>
         </div>
-      </section>
+      </div>
 
-      {error && <p className="error-text home-wide">{error}</p>}
+      {error && <p className="error-text">{error}</p>}
 
-      <div className="home-col">
-        <section className="sheet paper">
+      <div className="home-sec">
           <h2>Recent casts</h2>
           {!data ? (
             <p className="sub">Loading…</p>
@@ -205,39 +204,9 @@ export function HomeScreen({
               ))}
             </ul>
           )}
-        </section>
-
-        <section className="sheet paper">
-          <h2>Tally</h2>
-          {data && (
-            <div className="tally">
-              <div>
-                <b>{data.stats.kept}</b>
-                <span>kept</span>
-              </div>
-              <div>
-                <b className="gold">{data.stats.trophies}</b>
-                <span>trophies</span>
-              </div>
-              <div>
-                <b className="red">{data.stats.tossed}</b>
-                <span>tossed</span>
-              </div>
-              <div>
-                <b className="red">{data.stats.tossedFar}</b>
-                <span>tossed far</span>
-              </div>
-              <div>
-                <b>{data.stats.known}</b>
-                <span>already knew</span>
-              </div>
-            </div>
-          )}
-        </section>
       </div>
 
-      <div className="home-col">
-        <section className="sheet paper">
+      <div className="home-sec">
           <h2>Collections</h2>
           {data?.collectionsError ? (
             <p className="error-text">Collections aren&apos;t set up in the database yet. Run the collections SQL in Supabase, then refresh.</p>
@@ -267,9 +236,37 @@ export function HomeScreen({
               All collections
             </button>
           </div>
-        </section>
+      </div>
 
-        <section className="sheet paper">
+      <div className="home-sec">
+          <h2>Tally</h2>
+          {data && (
+            <div className="tally">
+              <div>
+                <b>{data.stats.kept}</b>
+                <span>kept</span>
+              </div>
+              <div>
+                <b className="gold">{data.stats.trophies}</b>
+                <span>trophies</span>
+              </div>
+              <div>
+                <b className="red">{data.stats.tossed}</b>
+                <span>tossed</span>
+              </div>
+              <div>
+                <b className="red">{data.stats.tossedFar}</b>
+                <span>tossed far</span>
+              </div>
+              <div>
+                <b>{data.stats.known}</b>
+                <span>already knew</span>
+              </div>
+            </div>
+          )}
+      </div>
+
+      <div className="home-sec">
           <h2>Never these artists</h2>
           <div className="bait">
             {data?.blocked.map((b) => (
@@ -293,9 +290,9 @@ export function HomeScreen({
               Block
             </button>
           </form>
-        </section>
+      </div>
 
-        <section className="sheet paper">
+      <div className="home-sec">
           <h2>Tackle check</h2>
           {!health ? (
             <p className="sub">Checking…</p>
@@ -310,8 +307,7 @@ export function HomeScreen({
               ))}
             </ul>
           )}
-        </section>
       </div>
-    </div>
+    </section>
   );
 }
