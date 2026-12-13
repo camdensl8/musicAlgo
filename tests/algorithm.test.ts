@@ -111,6 +111,20 @@ describe("era filter", () => {
   });
 });
 
+describe("prompt exclusions", () => {
+  it("'no christmas' drops holiday songs by title and album even without tags", async () => {
+    const p = parsePrompt("crooners no christmas");
+    const profile = buildProfile([await feature("Tony Bennett", "The Way You Look Tonight", 1)], p);
+    const base = await feature("Dean Martin", "Volare", 2);
+    const ctx = buildContext(profile, [base]);
+    const mk = (title: string, album?: string): TrackFeatures => ({ ...base, key: songKey("Dean Martin", title), title, album });
+    expect(scoreTrack(mk("Let It Snow! Let It Snow! Let It Snow!"), ctx).passed).toBe(false);
+    expect(scoreTrack(mk("White Christmas"), ctx).passed).toBe(false);
+    expect(scoreTrack(mk("Marshmallow World", "Christmas with Dino"), ctx).passed).toBe(false);
+    expect(scoreTrack(mk("Volare"), ctx).passed).toBe(true);
+  });
+});
+
 describe("one song, no prompt", () => {
   it("still deals cards when the bait has no genre or style data", async () => {
     const store = new MemoryStore();

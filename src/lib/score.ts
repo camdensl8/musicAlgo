@@ -174,6 +174,33 @@ function topShared(a: SparseVec, b: SparseVec, n: number): string[] {
     .slice(0, n);
 }
 
+/**
+ * Themes that rarely show up as tags but are obvious from the title or album ("White Christmas",
+ * "A Jolly Christmas from Frank Sinatra"). Keys are exclusion stems as parsed from the prompt.
+ */
+const THEMES: Record<string, string[]> = {
+  christma: [
+    "christmas", "xmas", "x-mas", "holiday", "santa", "jingle", "sleigh", "noel", "nowell", "yule", "mistletoe",
+    "reindeer", "rudolph", "frosty", "snowman", "let it snow", "winter wonderland", "silver bells", "silent night",
+    "holy night", "drummer boy", "deck the hall", "joy to the world", "hark the herald", "o come all ye",
+    "cold outside", "marshmallow world", "navidad", "nutcracker", "auld lang syne", "chestnuts", "o tannenbaum",
+    "carol", "bethlehem", "manger", "nativity", "wise men", "first noel", "god rest ye", "we three kings",
+  ],
+  live: ["live", "in concert", "live at", "live from"],
+  remix: ["remix", "rmx", "edit mix", "club mix"],
+};
+THEMES.xma = THEMES.christma;
+THEMES.holiday = THEMES.christma;
+
+/** True if an exclusion matches the song's title or album, by its own word or a known theme. */
+function excludedByText(stem: string, t: TrackFeatures): boolean {
+  const text = ` ${`${t.title} ${t.album ?? ""}`.toLowerCase().replace(/[^a-z0-9' -]+/g, " ")} `;
+  const words = THEMES[stem] ?? [];
+  if (words.some((w) => text.includes(` ${w}`))) return true;
+  // The excluded word itself at a word start ("christma" matches "Christmas", "ballad" matches "Ballads").
+  return stem.length >= 4 && text.includes(` ${stem}`);
+}
+
 export function scoreTrack(t: TrackFeatures, ctx: ScoreContext): ScoreBreakdown {
   const { profile: p, df, n } = ctx;
   const reasons: string[] = [];
@@ -213,10 +240,10 @@ export function scoreTrack(t: TrackFeatures, ctx: ScoreContext): ScoreBreakdown 
     reasons.push("artist excluded by your prompt");
   }
   const allTags = [...Object.keys(t.genre), ...Object.keys(t.style), ...Object.keys(t.mood)];
-  const hit = p.excludeTags.find((x) => allTags.some((tag) => tag === x || tag.startsWith(x)));
+  const hit = p.excludeTags.find((x) => allTags.some((tag) => tag === x || tag.startsWith(x)) || excludedByText(x, t));
   if (hit) {
     passed = false;
-    reasons.push(`tagged "${hit}", which your prompt excluded`);
+    reasons.push(`matches "${hit}", which your prompt excluded`);
   }
 
   // Attribute similarity (layers without data drop out and the rest are renormalized)
