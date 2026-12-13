@@ -34,6 +34,9 @@ interface View {
   seeds: Seed[];
   prompt?: string;
   recast?: number;
+  hand?: number;
+  keptBefore?: number;
+  reserveLeft?: number;
   round: Card[];
   playlist: Card[];
 }
@@ -174,6 +177,33 @@ export default function Home() {
     setPhase("rig");
   };
 
+  /** Deal another hand, shaped by everything kept and tossed so far. */
+  const anotherRound = async () => {
+    if (!view) return;
+    stopAudio();
+    setView({ ...view, message: "Dealing another hand", progress: 0.8 });
+    setPhase("casting");
+    try {
+      const v = await post<View>("/api/session/another", { id: view.id });
+      setView(v);
+      setPhase("hand");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  /** Throw a song off the finished playlist; the next-best song replaces it. */
+  const removeSong = async (key: string, verdict: "no" | "known") => {
+    if (!view) return;
+    if (playing === key) stopAudio();
+    setView({ ...view, playlist: view.playlist.filter((c) => c.key !== key) }); // feels instant
+    try {
+      setView(await post<View>("/api/session/remove", { id: view.id, key, verdict }));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
   /** Same seeds and description, new water. */
   const recastSame = () => {
     if (!view) return;
@@ -200,10 +230,27 @@ export default function Home() {
         <Bobber message={view?.message ?? "Rigging the line"} progress={view?.progress ?? 0.05} error={error} onReset={startOver} />
       )}
       {phase === "hand" && view && (
-        <Hand view={view} playing={playing} togglePlay={togglePlay} onReelIn={reelIn} onRecast={recastSame} onChangeBait={changeBait} />
+        <Hand
+          key={`${view.id}-${view.hand ?? 1}`}
+          view={view}
+          playing={playing}
+          togglePlay={togglePlay}
+          onReelIn={reelIn}
+          onAnother={anotherRound}
+          onRecast={recastSame}
+          onChangeBait={changeBait}
+        />
       )}
       {phase === "catch" && view && (
-        <Catch view={view} playing={playing} togglePlay={togglePlay} onReset={startOver} onRecast={recastSame} onChangeBait={changeBait} />
+        <Catch
+          view={view}
+          playing={playing}
+          togglePlay={togglePlay}
+          onReset={startOver}
+          onRecast={recastSame}
+          onChangeBait={changeBait}
+          onRemove={removeSong}
+        />
       )}
     </main>
   );
@@ -379,6 +426,7 @@ function Hand({
   playing,
   togglePlay,
   onReelIn,
+  onAnother,
   onRecast,
   onChangeBait,
 }: {
@@ -386,6 +434,7 @@ function Hand({
   playing: string | null;
   togglePlay: (key: string, url?: string | null) => void;
   onReelIn: () => void;
+  onAnother: () => void;
   onRecast: () => void;
   onChangeBait: () => void;
 }) {
@@ -400,7 +449,8 @@ function Hand({
   const pending = cards.filter((c) => !c.verdict && !exiting[c.key]);
   const active = pending[0];
   const idle = pending.slice(1, 7);
-  const kept = cards.filter((c) => c.verdict === "yes").length;
+  const keptHere = cards.filter((c) => c.verdict === "yes").length;
+  const kept = (view.keptBefore ?? 0) + keptHere;
 
   const decide = useCallback(
     (card: Card, verdict: Verdict, alsoBlock = false, strong = false) => {
@@ -463,12 +513,16 @@ function Hand({
     await queue.current;
     onReelIn();
   };
+  const another = async () => {
+    await queue.current; // make sure every answer is saved first
+    onAnother();
+  };
 
   return (
     <section className="table">
       {!allDone && (
         <div className="table-top paper">
-          Keep or toss
+          {(view.hand ?? 1) > 1 ? `Round ${view.hand}: keep or toss` : "Keep or toss"}
           <small>
             {pending.length} {pending.length === 1 ? "card" : "cards"} left · drag right to keep, left to toss, farther for more
           </small>
@@ -572,18 +626,23 @@ function Hand({
 
       {allDone && (
         <div className="reel-in paper">
-          <h2>{cards.length === 0 ? "No bites this time" : kept ? `${kept} in the creel` : "Nothing kept this round"}</h2>
+          <h2>{cards.length === 0 ? (view.hand && view.hand > 1 ? "Fished out" : "No bites this time") : kept ? `${kept} in the creel` : "Nothing kept yet"}</h2>
           <p className="sub">
             {cards.length === 0
-              ? "Nothing in these waters matched. Try different bait or a looser description."
-              : kept
-                ? "Reel in a full playlist built around what you kept."
-                : "Reel in anyway, or recast with different bait."}
+              ? view.hand && view.hand > 1
+                ? "No more good matches in these waters. Reel in what you have, or recast."
+                : "Nothing in these waters matched. Try different bait or a looser description."
+              : "Reel in a full playlist now, or deal another hand. Every keep and toss so far sharpens the next one."}
           </p>
           <div className="btn-row" style={{ justifyContent: "center" }}>
-            {cards.length > 0 && (
+            {(cards.length > 0 || (view.hand ?? 1) > 1) && (
               <button className="btn btn-primary" onClick={finish}>
                 Reel it in
+              </button>
+            )}
+            {cards.length > 0 && (
+              <button className="btn btn-ghost" onClick={another}>
+                Another round
               </button>
             )}
             <button className="btn btn-ghost" onClick={onRecast}>
@@ -652,6 +711,7 @@ function Catch({
   onReset,
   onRecast,
   onChangeBait,
+  onRemove,
 }: {
   view: View;
   playing: string | null;
@@ -659,6 +719,7 @@ function Catch({
   onReset: () => void;
   onRecast: () => void;
   onChangeBait: () => void;
+  onRemove: (key: string, verdict: "no" | "known") => void;
 }) {
   const [copied, setCopied] = useState(false);
   const list = view.playlist;
@@ -688,7 +749,8 @@ function Catch({
     <section className="catch paper">
       <h1>Your catch{view.recast ? ` · recast ${view.recast}` : ""}</h1>
       <p className="sub" style={{ marginTop: 6 }}>
-        {list.length} songs{view.seeds.length ? `, baited with ${view.seeds.map((s) => s.title).join(", ")}` : ""}.
+        {list.length} songs{view.seeds.length ? `, baited with ${view.seeds.map((x) => x.title).join(", ")}` : ""}. Throw back anything that doesn&apos;t
+        belong and the next-best song takes its place.
       </p>
       <ol className="catch-list">
         {list.map((c, i) => (
@@ -709,6 +771,14 @@ function Catch({
                 {playing === c.key ? <PauseIcon /> : <PlayIcon />}
               </button>
             )}
+            <span className="row-actions">
+              <button className="row-btn" onClick={() => onRemove(c.key, "known")} title="You already know it: remove it and never suggest it again">
+                Have it
+              </button>
+              <button className="row-btn toss" onClick={() => onRemove(c.key, "no")} title="Remove it and count it as a toss">
+                Throw back
+              </button>
+            </span>
           </li>
         ))}
       </ol>

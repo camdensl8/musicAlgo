@@ -125,6 +125,9 @@ export interface SessionState {
   finalRequested: boolean;
   finalStartedAt?: number;
   avoid?: string[]; // songs from earlier casts with the same bait (recast)
+  roundStart?: number; // index in round[] where the current hand starts (earlier hands come before it)
+  hands?: number; // how many hands have been dealt
+  reserve?: string[]; // next-best songs, used to refill the playlist when you throw one back
   recast?: number; // how many times this bait has been recast
   error?: string;
   createdAt: number;

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { enrichTrack } from "@/lib/enrich";
-import { advance, newSession, publicView, recordVerdict } from "@/lib/pipeline";
+import { advance, dealAnotherRound, newSession, publicView, recordVerdict, removeFromPlaylist } from "@/lib/pipeline";
 import { buildProfile } from "@/lib/profile";
 import { parsePrompt } from "@/lib/prompt";
 import { buildContext, enSimilarity, scorePool, scoreTrack } from "@/lib/score";
@@ -204,5 +204,36 @@ describe("recast with the same bait", () => {
     let b = newSession("r2", a.prompt, a.seeds, { avoid: [...shown], recast: 1 });
     for (let i = 0; i < 6 && b.stage !== "round"; i++) b = await advance(b, deps);
     for (const k of Object.keys(b.enriched)) expect(shown.has(k)).toBe(false);
+  });
+});
+
+describe("another round and editing the catch", () => {
+  it("deals a fresh hand without repeats or tossed artists, then refills the playlist after a throw-back", async () => {
+    const store = new MemoryStore();
+    const deps = { sources: fakeSources(), store, roundSize: 2, playlistSize: 4 };
+    let s = newSession("more-1", "", [seed]);
+    for (let i = 0; i < 6 && s.stage !== "round"; i++) s = await advance(s, deps);
+    const [a, b] = s.round;
+    await recordVerdict(s, a, "yes", store);
+    await recordVerdict(s, b, "no", store);
+    const tossedArtist = s.enriched[b].artist;
+
+    s = await dealAnotherRound(s, deps);
+    const hand2 = publicView(s).round.map((c) => c!);
+    expect(publicView(s).hand).toBe(2);
+    expect(publicView(s).keptBefore).toBe(1);
+    expect(hand2.some((c) => c.key === a || c.key === b)).toBe(false);
+    expect(hand2.some((c) => c.artist === tossedArtist)).toBe(false);
+
+    s.stage = "final";
+    for (let i = 0; i < 6 && s.stage !== "done"; i++) s = await advance(s, deps);
+    expect(s.playlist[0]).toBe(a); // round-1 keeper still leads
+    const before = s.playlist.length;
+    const victim = s.playlist[s.playlist.length - 1];
+    const reserveBefore = s.reserve?.length ?? 0;
+    s = await removeFromPlaylist(s, victim, "no", store);
+    expect(s.playlist).not.toContain(victim);
+    if (reserveBefore > 0) expect(s.playlist.length).toBe(before); // refilled
+    expect(store.feedback.find((f) => f.songKey === victim)?.verdict).toBe("no");
   });
 });

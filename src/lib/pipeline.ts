@@ -327,7 +327,29 @@ async function stageFinal(s: SessionState, deps: Deps, now: () => number) {
     s.message = `Reeling in: ${s.queue.length} songs still on the line`;
     return;
   }
-  // Strong answers count twice in the averages.
+  const { kept, tossed, profile } = feedbackSoFar(s);
+
+  const { pool, ctx } = await context(s, deps, profile);
+  const tossedArtists = new Set(tossed.map((t) => normalizeName(t.artist)));
+  const exclude = new Set([...s.round.filter((k) => s.verdicts[k] !== "yes"), ...(await deps.store.knownKeys())]);
+  for (const t of pool) if (tossedArtists.has(normalizeName(t.artist))) exclude.add(t.key);
+  kept.forEach((t) => exclude.add(t.key));
+
+  const size = deps.playlistSize ?? config.playlistSize;
+  const scored = scorePool(pool, ctx, size);
+  const keptKeys = [...new Set(kept.map((t) => t.key))];
+  const fillCount = Math.max(0, size - keptKeys.length);
+  const ranked = pickDiverse(scored, fillCount + 20, { exclude }); // extra songs kept in reserve for refills
+  for (const x of ranked) s.why[x.t.key] = x.s.reasons.slice(0, 2);
+  s.playlist = [...keptKeys, ...ranked.slice(0, fillCount).map((x) => x.t.key)];
+  s.reserve = ranked.slice(fillCount).map((x) => x.t.key);
+  s.profile = profile;
+  s.stage = "done";
+  s.message = `Your catch: ${s.playlist.length} songs`;
+}
+
+/** Everything answered so far, across all hands. Strong answers count twice in the averages. */
+function feedbackSoFar(s: SessionState) {
   const pick = (...v: Verdict[]) =>
     s.round
       .filter((k) => v.includes(s.verdicts[k]))
@@ -338,21 +360,64 @@ async function stageFinal(s: SessionState, deps: Deps, now: () => number) {
   const tossed = pick("no", "known_no");
   // Songs you already know and like steer the station too, but stay out of the playlist.
   const profile = applyFeedback(s.profile!, [...kept, ...pick("known")], tossed);
+  return { kept, tossed, profile };
+}
 
+/* ---------------- another round: deal a new hand from the updated station ---------------- */
+
+export async function dealAnotherRound(s: SessionState, deps: Deps): Promise<SessionState> {
+  if (s.stage !== "round") throw new Error("Finish this hand first");
+  const now = deps.now ?? Date.now;
+  const start = now();
+  const budget = deps.budgetMs ?? config.workBudgetMs;
+  if (s.queue.length) await stageEnrich(s, deps, () => budget - (now() - start)); // keep fishing a little
+
+  const roundSize = deps.roundSize ?? config.roundSize;
+  const { tossed, profile } = feedbackSoFar(s);
   const { pool, ctx } = await context(s, deps, profile);
+  const exclude = new Set([...s.round, ...(await deps.store.knownKeys())]);
   const tossedArtists = new Set(tossed.map((t) => normalizeName(t.artist)));
-  const exclude = new Set([...s.round.filter((k) => s.verdicts[k] !== "yes"), ...(await deps.store.knownKeys())]);
   for (const t of pool) if (tossedArtists.has(normalizeName(t.artist))) exclude.add(t.key);
-  kept.forEach((t) => exclude.add(t.key));
 
-  const size = deps.playlistSize ?? config.playlistSize;
-  const scored = scorePool(pool, ctx, size);
-  const fill = pickDiverse(scored, Math.max(0, size - kept.length), { exclude });
-  for (const x of fill) s.why[x.t.key] = x.s.reasons.slice(0, 2);
-  s.playlist = [...new Set(kept.map((t) => t.key)), ...fill.map((x) => x.t.key)];
-  s.profile = profile;
-  s.stage = "done";
+  const scored = scorePool(pool, ctx, roundSize * 2);
+  for (const x of scored) if (!exclude.has(x.t.key)) s.why[x.t.key] = x.s.reasons.filter((r) => !r.startsWith("outside")).slice(0, 2);
+  let next = pickDiverse(scored, roundSize, { requirePreview: true, exclude }).map((x) => x.t.key);
+  if (next.length < roundSize) {
+    const more = pickDiverse(scored, roundSize - next.length, { exclude: new Set([...exclude, ...next]) });
+    next = [...next, ...more.map((x) => x.t.key)];
+  }
+  s.roundStart = s.round.length;
+  s.round.push(...next);
+  s.hands = (s.hands ?? 1) + 1;
+  s.message = next.length ? "Fresh hand. Keep or toss." : "These waters are fished out. Reel in or recast.";
+  await deps.store.saveSession(s);
+  return s;
+}
+
+/* ---------------- throw a song off the finished playlist ---------------- */
+
+export async function removeFromPlaylist(s: SessionState, key: string, verdict: "no" | "known", store: Store): Promise<SessionState> {
+  if (s.stage !== "done" || !s.playlist.includes(key)) throw new Error("That song is not in this playlist");
+  const t = s.enriched[key];
+  if (t) {
+    await store.addFeedback(s.id, { songKey: key, artist: t.artist, title: t.title, verdict, features: { genre: t.genre, style: t.style, mood: t.mood } });
+    if (verdict === "known") await store.addKnown(key, t.artist, t.title);
+  }
+  s.verdicts[key] = verdict;
+  s.playlist = s.playlist.filter((k) => k !== key);
+  // Refill from the reserve (skipping the thrown-back artist if it was a toss).
+  const known = await store.knownKeys();
+  const artist = t ? normalizeName(t.artist) : "";
+  const reserve = s.reserve ?? [];
+  const i = reserve.findIndex((k) => !known.has(k) && !s.playlist.includes(k) && !(verdict === "no" && s.enriched[k] && normalizeName(s.enriched[k].artist) === artist));
+  if (i >= 0) {
+    s.playlist.push(reserve[i]);
+    reserve.splice(i, 1);
+  }
+  s.reserve = reserve;
   s.message = `Your catch: ${s.playlist.length} songs`;
+  await store.saveSession(s);
+  return s;
 }
 
 /* ---------------- feedback from the keep/toss round ---------------- */
@@ -396,7 +461,10 @@ export function publicView(s: SessionState) {
     seeds: s.seeds,
     prompt: s.prompt,
     recast: s.recast ?? 0,
-    round: s.stage === "round" || s.stage === "final" || s.stage === "done" ? s.round.map(card).filter(Boolean) : [],
+    round: s.stage === "round" || s.stage === "final" || s.stage === "done" ? s.round.slice(s.roundStart ?? 0).map(card).filter(Boolean) : [],
+    hand: s.hands ?? 1,
+    keptBefore: s.round.slice(0, s.roundStart ?? 0).filter((k) => s.verdicts[k] === "yes").length,
+    reserveLeft: s.reserve?.length ?? 0,
     playlist: s.stage === "done" ? s.playlist.map(card).filter(Boolean) : [],
     finalRequested: s.finalRequested,
   };
