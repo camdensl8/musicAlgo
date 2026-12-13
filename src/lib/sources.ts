@@ -59,6 +59,7 @@ export interface Sources {
   trackDetail(deezerId: number): Promise<{ isrc?: string; year?: number } | null>;
   deezerRelatedArtists(artistDeezerId: number, limit: number): Promise<{ id: number; name: string }[]>;
   deezerArtistTop(artistDeezerId: number, limit: number): Promise<DeezerTrack[]>;
+  deezerArtistRadio(artistDeezerId: number, limit: number): Promise<DeezerTrack[]>;
   similarTracks(artist: string, title: string, limit: number): Promise<{ artist: string; title: string; match: number }[]>;
   similarArtists(artist: string, limit: number): Promise<{ name: string; match: number }[]>;
   artistTopTracks(artist: string, limit: number): Promise<{ title: string; playcount: number; listeners: number }[]>;
@@ -103,6 +104,7 @@ export function normalizeRole(role: string): string | null {
 
 export function liveSources(store: Store): Sources {
   const lfm = (params: Record<string, string | number>, ttlDays: number) => {
+    if (!config.lastfmKey) return Promise.resolve(null); // Last.fm is optional
     const qs = new URLSearchParams({ ...Object.fromEntries(Object.entries(params).map(([k, v]) => [k, String(v)])), api_key: config.lastfmKey, format: "json", autocorrect: "1" });
     return getJson<Record<string, any>>({
       host: "lastfm",
@@ -163,6 +165,10 @@ export function liveSources(store: Store): Sources {
     },
     async deezerArtistTop(id, limit) {
       const b = await dz(`/artist/${id}/top?limit=${limit}`, 14);
+      return arr(b?.data).map(toDeezer);
+    },
+    async deezerArtistRadio(id, limit) {
+      const b = await dz(`/artist/${id}/radio?limit=${limit}`, 7);
       return arr(b?.data).map(toDeezer);
     },
     async similarTracks(artist, title, limit) {

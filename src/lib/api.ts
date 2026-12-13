@@ -16,7 +16,6 @@ export function fail(e: unknown, status = 500) {
 export function missingKeys(): string[] {
   const missing: string[] = [];
   if (process.env.DEMO_MODE === "1") return missing;
-  if (!process.env.LASTFM_API_KEY) missing.push("LASTFM_API_KEY");
   if (!process.env.CONTACT_EMAIL) missing.push("CONTACT_EMAIL");
   return missing;
 }

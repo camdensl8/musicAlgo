@@ -98,7 +98,10 @@ async function stageResolve(s: SessionState, deps: Deps, timeLeft: () => number)
   for (const seed of s.seeds) {
     tasks.push({ kind: "simTracks", artist: seed.artist, title: seed.title });
     tasks.push({ kind: "simArtists", artist: seed.artist });
-    if (seed.artistDeezerId) tasks.push({ kind: "dzRelated", id: seed.artistDeezerId });
+    if (seed.artistDeezerId) {
+      tasks.push({ kind: "dzRelated", id: seed.artistDeezerId });
+      tasks.push({ kind: "dzRadio", id: seed.artistDeezerId });
+    }
   }
   // Top station styles (and prompt words) as Last.fm tags. Page 2+ skips the most-played radio staples.
   const styleTags = Object.entries(s.profile.style).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([t]) => t);
@@ -155,11 +158,16 @@ async function stageCandidates(s: SessionState, deps: Deps, timeLeft: () => numb
         for (const t of await src.tagTopTracks(task.tag, task.page, 50).catch(() => [])) add(t.artist, t.title, 0.3, `tag: ${task.tag}`);
         break;
       case "dzRelated":
-        for (const a of (await src.deezerRelatedArtists(task.id, 10).catch(() => [])).slice(0, 6))
-          s.tasks.push({ kind: "dzTop", id: a.id, name: a.name });
+        // Deezer lists related artists strongest first.
+        (await src.deezerRelatedArtists(task.id, 12).catch(() => [])).slice(0, 10).forEach((a, i) =>
+          s.tasks.push({ kind: "dzTop", id: a.id, name: a.name, coSim: Math.max(0.35, 0.75 - 0.04 * i) }),
+        );
         break;
       case "dzTop":
-        for (const t of (await src.deezerArtistTop(task.id, 6).catch(() => [])).slice(1)) add(t.artist, t.title, 0.5, "related artist");
+        for (const t of (await src.deezerArtistTop(task.id, 7).catch(() => [])).slice(1)) add(t.artist, t.title, task.coSim, "related artist");
+        break;
+      case "dzRadio":
+        for (const t of await src.deezerArtistRadio(task.id, 40).catch(() => [])) add(t.artist, t.title, 0.55, "artist radio");
         break;
       case "enGenres": {
         const artists = await deps.store.enArtistsInGenres(s.profile?.en ?? [], 25);

@@ -146,6 +146,9 @@ export function fakeSources(): Sources {
     async deezerArtistTop() {
       return [];
     },
+    async deezerArtistRadio() {
+      return [];
+    },
     async similarTracks(artist, title) {
       if (songKey(artist, title) === songKey("Tony Bennett", "The Way You Look Tonight"))
         return similarToSeed.map(([a, t, match]) => ({ artist: a, title: t, match }));

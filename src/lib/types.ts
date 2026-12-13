@@ -95,7 +95,8 @@ export type Task =
   | { kind: "artistTop"; artist: string; coSim: number; via: string }
   | { kind: "tagTop"; tag: string; page: number }
   | { kind: "dzRelated"; id: number }
-  | { kind: "dzTop"; id: number; name: string }
+  | { kind: "dzTop"; id: number; name: string; coSim: number }
+  | { kind: "dzRadio"; id: number }
   | { kind: "enGenres" };
 
 export interface SessionState {

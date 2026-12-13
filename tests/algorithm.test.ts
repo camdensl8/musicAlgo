@@ -148,3 +148,35 @@ describe("pipeline end to end", () => {
     expect(tracks.length).toBeGreaterThan(10);
   });
 });
+
+describe("without Last.fm", () => {
+  it("still builds a crooner round from Deezer radio, MusicBrainz and Discogs", async () => {
+    const base = fakeSources();
+    const radio = [
+      ["Frank Sinatra", "Fly Me to the Moon"],
+      ["Dean Martin", "Ain't That a Kick in the Head"],
+      ["Nat King Cole", "Unforgettable"],
+      ["Marvin Gaye", "What's Going On"],
+      ["Frank Sinatra", "Summer Wind"],
+      ["Frank Sinatra", "Come Fly With Me"],
+    ];
+    const noLastfm = {
+      ...base,
+      similarTracks: async () => [],
+      similarArtists: async () => [],
+      artistTopTracks: async () => [],
+      tagTopTracks: async () => [],
+      artistTags: async () => [],
+      artistStats: async () => null,
+      trackInfo: async () => null,
+      deezerArtistRadio: async () => (await Promise.all(radio.map(([a, t]) => base.findTrack(a, t)))).filter((x) => x !== null),
+    };
+    const store = new MemoryStore();
+    let s = newSession("nolfm", "", [seed]);
+    for (let i = 0; i < 6 && s.stage !== "round"; i++) s = await advance(s, { sources: noLastfm, store, roundSize: 3 });
+    expect(s.stage).toBe("round");
+    const artists = s.round.map((k) => s.enriched[k].artist);
+    expect(artists.length).toBeGreaterThan(0);
+    expect(artists).not.toContain("Marvin Gaye");
+  });
+});

@@ -26,7 +26,7 @@ export async function GET() {
   checks.deezer = await probe("https://api.deezer.com/search?q=sinatra&limit=1");
   checks.lastfm = env.LASTFM_API_KEY
     ? await probe(`https://ws.audioscrobbler.com/2.0/?method=artist.getinfo&artist=Frank%20Sinatra&format=json&api_key=${encodeURIComponent(env.LASTFM_API_KEY)}`)
-    : { status: "missing" };
+    : { status: "missing", detail: "optional: stations work without it, but Last.fm adds similar songs and mood tags" };
   checks.contactEmail = env.CONTACT_EMAIL ? { status: "ok" } : { status: "missing" };
   checks.musicbrainz = env.CONTACT_EMAIL
     ? await probe("https://musicbrainz.org/ws/2/isrc/USCA20300966?fmt=json")

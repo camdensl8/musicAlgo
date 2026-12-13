@@ -87,8 +87,12 @@ export async function enrichTrack(
     const scale = w.source.discogs * w.level.album;
     addLayers(track, { genre: merge({}, unit(g.genre), scale), style: merge({}, unit(g.style), scale), mood: merge({}, unit(g.mood), scale) });
   }
-  // Artist level
+  // Artist level: Last.fm artist tags, or MusicBrainz artist genres when Last.fm is not available
   if (artistTags.length) addLayers(artistLevel, tagsToLayers(artistTags, w.source.lastfm * w.level.artist, artist));
+  else if (mb?.artistId) {
+    const mba = await src.mbArtist(mb.artistId).catch(() => null);
+    if (mba?.genres.length) addLayers(artistLevel, tagsToLayers(mba.genres, w.source.musicbrainz * w.level.artist, artist));
+  }
   addLayers(track, artistLevel);
 
   // Original release year: MusicBrainz first release beats reissue dates from Deezer/Discogs.
