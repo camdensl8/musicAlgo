@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { CollectionDetail, CollectionsList, SaveToCollection } from "./collections-ui";
 
 type Verdict = "yes" | "no" | "known" | "known_no";
 interface Card {
@@ -35,12 +36,14 @@ interface View {
   prompt?: string;
   recast?: number;
   hand?: number;
+  collectionId?: string | null;
+  collectionName?: string | null;
   keptBefore?: number;
   reserveLeft?: number;
   round: Card[];
   playlist: Card[];
 }
-type Phase = "rig" | "casting" | "hand" | "reeling" | "catch";
+type Phase = "rig" | "casting" | "hand" | "reeling" | "catch" | "collections" | "collection";
 
 const SESSION_KEY = "musicAlgo.session";
 const store = {
@@ -167,6 +170,31 @@ export default function Home() {
   };
 
   const [rigStart, setRigStart] = useState<{ prompt: string; seeds: Seed[] } | null>(null);
+  const [openCollection, setOpenCollection] = useState<string | null>(null);
+  const [backTo, setBackTo] = useState<Phase>("rig");
+
+  const showCollections = () => {
+    stopAudio();
+    setBackTo(phase === "catch" ? "catch" : "rig");
+    setPhase("collections");
+  };
+
+  /** Fish a collection: its songs are the bait and every keep goes into it. */
+  const fishCollection = async (collectionId: string, prompt = "") => {
+    setError(null);
+    stopAudio();
+    setPhase("casting");
+    setView(null);
+    try {
+      const v = await post<View>("/api/session/create", { collectionId, prompt });
+      store.set(v.id);
+      setView(v);
+      await pump(v.id);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+      setPhase("collections");
+    }
+  };
 
   const startOver = () => {
     stopAudio();
@@ -225,6 +253,24 @@ export default function Home() {
   return (
     <main className="app">
       <div className="wordmark">musicAlgo</div>
+      {(phase === "rig" || phase === "catch") && (
+        <button className="btn btn-ghost nav-btn" onClick={showCollections}>
+          Collections
+        </button>
+      )}
+      {phase === "collections" && (
+        <CollectionsList
+          onOpen={(id) => {
+            setOpenCollection(id);
+            setPhase("collection");
+          }}
+          onFish={(id) => fishCollection(id)}
+          onBack={() => setPhase(backTo === "catch" && view ? "catch" : "rig")}
+        />
+      )}
+      {phase === "collection" && openCollection && (
+        <CollectionDetail id={openCollection} onFish={fishCollection} onBack={() => setPhase("collections")} />
+      )}
       {phase === "rig" && <Rig key={rigStart ? "edit" : "new"} onCast={cast} error={error} initial={rigStart} />}
       {(phase === "casting" || phase === "reeling") && (
         <Bobber message={view?.message ?? "Rigging the line"} progress={view?.progress ?? 0.05} error={error} onReset={startOver} />
@@ -522,7 +568,8 @@ function Hand({
     <section className="table">
       {!allDone && (
         <div className="table-top paper">
-          {(view.hand ?? 1) > 1 ? `Round ${view.hand}: keep or toss` : "Keep or toss"}
+          {view.collectionName ? `Fishing ${view.collectionName}: ` : ""}
+          {(view.hand ?? 1) > 1 ? `round ${view.hand}, keep or toss` : view.collectionName ? "keep or toss" : "Keep or toss"}
           <small>
             {pending.length} {pending.length === 1 ? "card" : "cards"} left · drag right to keep, left to toss, farther for more
           </small>
@@ -723,6 +770,10 @@ function Catch({
 }) {
   const [copied, setCopied] = useState(false);
   const list = view.playlist;
+  const saver = useRef<{ save: (keys: string[]) => Promise<void>; ready: boolean } | null>(null);
+  const register = useCallback((save: (keys: string[]) => Promise<void>, ready: boolean) => {
+    saver.current = { save, ready };
+  }, []);
   const text = list.map((c) => `${c.artist} - ${c.title}`).join("\n");
 
   const copy = async () => {
@@ -749,7 +800,7 @@ function Catch({
     <section className="catch paper">
       <h1>Your catch{view.recast ? ` · recast ${view.recast}` : ""}</h1>
       <p className="sub" style={{ marginTop: 6 }}>
-        {list.length} songs{view.seeds.length ? `, baited with ${view.seeds.map((x) => x.title).join(", ")}` : ""}. Throw back anything that doesn&apos;t
+        {list.length} {list.length === 1 ? "song" : "songs"}{view.seeds.length ? `, baited with ${view.seeds.map((x) => x.title).join(", ")}` : ""}. Throw back anything that doesn&apos;t
         belong and the next-best song takes its place.
       </p>
       <ol className="catch-list">
@@ -771,17 +822,41 @@ function Catch({
                 {playing === c.key ? <PauseIcon /> : <PlayIcon />}
               </button>
             )}
-            <span className="row-actions">
-              <button className="row-btn" onClick={() => onRemove(c.key, "known")} title="You already know it: remove it and never suggest it again">
-                Have it
+            <span className="icon-actions">
+              <button className="icon-btn save" onClick={() => saver.current?.save([c.key])} title="Save to collection" aria-label={`Save ${c.title} to collection`}>
+                <PlusIcon />
               </button>
-              <button className="row-btn toss" onClick={() => onRemove(c.key, "no")} title="Remove it and count it as a toss">
-                Throw back
+              <button className="icon-btn cooler" onClick={() => onRemove(c.key, "known")} title="Have it: already in your cooler. Removes it and never suggests it again." aria-label={`Have it: ${c.title}`}>
+                <CoolerIcon />
+              </button>
+              <button className="icon-btn throwback" onClick={() => onRemove(c.key, "no")} title="Throw back: removes it and counts as a toss" aria-label={`Throw back ${c.title}`}>
+                <SplashIcon />
               </button>
             </span>
           </li>
         ))}
       </ol>
+      <SaveToCollection sessionId={view.id} keys={list.map((c) => c.key)} defaultId={view.collectionId} register={register} />
+      <p className="legend">
+        <span className="legend-item">
+          <span className="icon-btn save small">
+            <PlusIcon />
+          </span>
+          save to collection
+        </span>
+        <span className="legend-item">
+          <span className="icon-btn cooler small">
+            <CoolerIcon />
+          </span>
+          have it
+        </span>
+        <span className="legend-item">
+          <span className="icon-btn throwback small">
+            <SplashIcon />
+          </span>
+          throw back
+        </span>
+      </p>
       <div className="btn-row">
         <button className="btn btn-primary" onClick={copy}>
           {copied ? "Copied" : "Copy for Apple Music"}
@@ -820,6 +895,36 @@ function PlayIcon() {
   return (
     <svg viewBox="0 0 24 24" aria-hidden="true">
       <path d="M7 4.5v15l12.5-7.5z" fill="currentColor" />
+    </svg>
+  );
+}
+function PlusIcon() {
+  return (
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M12 5v14M5 12h14" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" fill="none" />
+    </svg>
+  );
+}
+/** A green fishing cooler with a white lid and handle. */
+function CoolerIcon() {
+  return (
+    <svg viewBox="0 0 28 24" aria-hidden="true">
+      <path d="M9 6.5 Q14 1.5 19 6.5" stroke="#2f7d45" strokeWidth="2" fill="none" strokeLinecap="round" />
+      <rect x="3" y="6.5" width="22" height="5" rx="1.6" fill="#f4f1e6" stroke="#2f7d45" strokeWidth="1" />
+      <rect x="4" y="11" width="20" height="10.5" rx="1.8" fill="#2f7d45" />
+      <rect x="11.5" y="13.5" width="5" height="2.2" rx="1" fill="#f4f1e6" />
+      <rect x="5" y="19" width="18" height="1.4" fill="#245f35" />
+    </svg>
+  );
+}
+/** A red splash. */
+function SplashIcon() {
+  return (
+    <svg viewBox="0 0 28 24" aria-hidden="true">
+      <path d="M14 3 C 15.6 7.6 18.5 9.3 17.6 13 C 16.9 15.6 11.1 15.6 10.4 13 C 9.5 9.3 12.4 7.6 14 3 Z" fill="#fff" />
+      <path d="M6.5 8 C 7.6 10.2 9 11 8.5 12.6 C 8.1 13.8 5.5 13.8 5.1 12.6 C 4.7 11 5.6 10.2 6.5 8 Z" fill="#fff" />
+      <path d="M21.5 8 C 22.4 10.2 23.3 11 22.9 12.6 C 22.5 13.8 19.9 13.8 19.5 12.6 C 19.1 11 20.6 10.2 21.5 8 Z" fill="#fff" />
+      <path d="M3 19 Q 8 15.5 14 18.5 Q 20 15.5 25 19 Q 20 21.8 14 20.4 Q 8 21.8 3 19 Z" fill="#fff" />
     </svg>
   );
 }

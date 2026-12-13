@@ -120,6 +120,7 @@ export async function enrichTrack(
     artist: dz?.artist || artist,
     title: dz?.title || title,
     deezerId: dz?.deezerId,
+    artistDeezerId: dz?.artistDeezerId,
     album: dz?.album,
     preview: dz?.preview ?? null,
     cover: dz?.cover ?? null,

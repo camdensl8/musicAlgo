@@ -10,6 +10,36 @@ export interface FeedbackRow {
   features?: { genre: SparseVec; style: SparseVec; mood: SparseVec; strength?: number }; // strength 2 = Trophy / Toss far
 }
 
+export interface Collection {
+  id: string;
+  name: string;
+  createdAt: string;
+  count: number;
+  newCount: number; // songs not yet downloaded for Apple Music
+}
+
+export interface CollectionSong {
+  songKey: string;
+  artist: string;
+  title: string;
+  album?: string | null;
+  year?: number | null;
+  cover?: string | null;
+  deezerId?: number | null;
+  artistDeezerId?: number | null;
+  features?: { genre: SparseVec; style: SparseVec; mood: SparseVec } | null;
+  source?: string | null;
+  addedAt?: string;
+  exportedAt?: string | null;
+}
+
+export interface CollectionToss {
+  songKey: string;
+  artist: string;
+  features?: { genre: SparseVec; style: SparseVec; mood: SparseVec } | null;
+  strong: boolean;
+}
+
 export interface EnGenre {
   genre: string;
   x: number;
@@ -34,6 +64,19 @@ export interface Store {
   enGenreInfo(genres: string[]): Promise<Record<string, EnGenre>>;
   enLoaded(): Promise<boolean>;
   enArtistsInGenres(genres: string[], limit: number): Promise<string[]>;
+  // Collections
+  listCollections(): Promise<Collection[]>;
+  createCollection(name: string): Promise<Collection>;
+  renameCollection(id: string, name: string): Promise<void>;
+  deleteCollection(id: string): Promise<void>;
+  getCollection(id: string): Promise<Collection | undefined>;
+  collectionSongs(id: string): Promise<CollectionSong[]>;
+  addCollectionSongs(id: string, songs: CollectionSong[]): Promise<number>; // returns how many were new
+  removeCollectionSong(id: string, songKey: string): Promise<void>;
+  updateCollectionSongFeatures(id: string, songKey: string, patch: Partial<CollectionSong>): Promise<void>;
+  markExported(id: string, songKeys: string[]): Promise<void>;
+  collectionTosses(id: string): Promise<CollectionToss[]>;
+  addCollectionToss(id: string, toss: CollectionToss): Promise<void>;
 }
 
 /* ---------------- In-memory (local dev and tests) ---------------- */
@@ -46,6 +89,72 @@ export class MemoryStore implements Store {
   blocked = new Map<string, string>();
   enArtist = new Map<string, string[]>();
   enGenres = new Map<string, EnGenre>();
+  collections = new Map<string, { id: string; name: string; createdAt: string }>();
+  colSongs = new Map<string, Map<string, CollectionSong>>();
+  colTosses = new Map<string, Map<string, CollectionToss>>();
+
+  private summary(id: string): Collection | undefined {
+    const c = this.collections.get(id);
+    if (!c) return undefined;
+    const songs = [...(this.colSongs.get(id)?.values() ?? [])];
+    return { ...c, count: songs.length, newCount: songs.filter((x) => !x.exportedAt).length };
+  }
+  async listCollections() {
+    return [...this.collections.keys()].map((id) => this.summary(id)!).sort((a, b) => a.name.localeCompare(b.name));
+  }
+  async createCollection(name: string) {
+    const id = crypto.randomUUID();
+    this.collections.set(id, { id, name, createdAt: new Date().toISOString() });
+    this.colSongs.set(id, new Map());
+    this.colTosses.set(id, new Map());
+    return this.summary(id)!;
+  }
+  async renameCollection(id: string, name: string) {
+    const c = this.collections.get(id);
+    if (c) c.name = name;
+  }
+  async deleteCollection(id: string) {
+    this.collections.delete(id);
+    this.colSongs.delete(id);
+    this.colTosses.delete(id);
+  }
+  async getCollection(id: string) {
+    return this.summary(id);
+  }
+  async collectionSongs(id: string) {
+    return [...(this.colSongs.get(id)?.values() ?? [])].sort((a, b) => (b.addedAt ?? "").localeCompare(a.addedAt ?? ""));
+  }
+  async addCollectionSongs(id: string, songs: CollectionSong[]) {
+    const m = this.colSongs.get(id);
+    if (!m) throw new Error("Collection not found");
+    let added = 0;
+    for (const x of songs) {
+      if (m.has(x.songKey)) continue;
+      m.set(x.songKey, { ...x, addedAt: new Date().toISOString(), exportedAt: null });
+      added++;
+    }
+    return added;
+  }
+  async removeCollectionSong(id: string, songKey: string) {
+    this.colSongs.get(id)?.delete(songKey);
+  }
+  async updateCollectionSongFeatures(id: string, songKey: string, patch: Partial<CollectionSong>) {
+    const x = this.colSongs.get(id)?.get(songKey);
+    if (x) Object.assign(x, patch);
+  }
+  async markExported(id: string, songKeys: string[]) {
+    const now = new Date().toISOString();
+    for (const k of songKeys) {
+      const x = this.colSongs.get(id)?.get(k);
+      if (x) x.exportedAt = now;
+    }
+  }
+  async collectionTosses(id: string) {
+    return [...(this.colTosses.get(id)?.values() ?? [])];
+  }
+  async addCollectionToss(id: string, toss: CollectionToss) {
+    this.colTosses.get(id)?.set(toss.songKey, toss);
+  }
 
   async cacheGet<T>(key: string) {
     const hit = this.cache.get(key);
@@ -200,6 +309,96 @@ export class SupabaseStore implements Store {
     const { count } = await this.db.from("en_genres").select("genre", { count: "exact", head: true });
     this.enLoadedCache = (count ?? 0) > 0;
     return this.enLoadedCache;
+  }
+  async listCollections() {
+    const { data: cols } = await this.db.from("collections").select("id, name, created_at").order("name");
+    const out: Collection[] = [];
+    for (const c of cols ?? []) {
+      const { count } = await this.db.from("collection_songs").select("song_key", { count: "exact", head: true }).eq("collection_id", c.id);
+      const { count: fresh } = await this.db
+        .from("collection_songs")
+        .select("song_key", { count: "exact", head: true })
+        .eq("collection_id", c.id)
+        .is("exported_at", null);
+      out.push({ id: c.id, name: c.name, createdAt: c.created_at, count: count ?? 0, newCount: fresh ?? 0 });
+    }
+    return out;
+  }
+  async createCollection(name: string) {
+    const { data, error } = await this.db.from("collections").insert({ name }).select("id, name, created_at").single();
+    if (error) throw new Error(error.message);
+    return { id: data.id, name: data.name, createdAt: data.created_at, count: 0, newCount: 0 };
+  }
+  async renameCollection(id: string, name: string) {
+    await this.db.from("collections").update({ name }).eq("id", id);
+  }
+  async deleteCollection(id: string) {
+    await this.db.from("collections").delete().eq("id", id);
+  }
+  async getCollection(id: string) {
+    return (await this.listCollections()).find((c) => c.id === id);
+  }
+  async collectionSongs(id: string) {
+    const out: CollectionSong[] = [];
+    for (let from = 0; ; from += 1000) {
+      const { data } = await this.db
+        .from("collection_songs")
+        .select("*")
+        .eq("collection_id", id)
+        .order("added_at", { ascending: false })
+        .range(from, from + 999);
+      for (const r of data ?? [])
+        out.push({
+          songKey: r.song_key, artist: r.artist, title: r.title, album: r.album, year: r.year, cover: r.cover,
+          deezerId: r.deezer_id, artistDeezerId: r.artist_deezer_id, features: r.features, source: r.source,
+          addedAt: r.added_at, exportedAt: r.exported_at,
+        });
+      if (!data || data.length < 1000) break;
+    }
+    return out;
+  }
+  async addCollectionSongs(id: string, songs: CollectionSong[]) {
+    if (songs.length === 0) return 0;
+    const existing = new Set((await this.collectionSongs(id)).map((x) => x.songKey));
+    const rows = songs
+      .filter((x) => !existing.has(x.songKey))
+      .map((x) => ({
+        collection_id: id, song_key: x.songKey, artist: x.artist, title: x.title, album: x.album ?? null, year: x.year ?? null,
+        cover: x.cover ?? null, deezer_id: x.deezerId ?? null, artist_deezer_id: x.artistDeezerId ?? null,
+        features: x.features ?? null, source: x.source ?? null,
+      }));
+    const unique = [...new Map(rows.map((r) => [r.song_key, r])).values()];
+    for (let i = 0; i < unique.length; i += 500) {
+      const { error } = await this.db.from("collection_songs").upsert(unique.slice(i, i + 500), { ignoreDuplicates: true });
+      if (error) throw new Error(error.message);
+    }
+    return unique.length;
+  }
+  async removeCollectionSong(id: string, songKey: string) {
+    await this.db.from("collection_songs").delete().eq("collection_id", id).eq("song_key", songKey);
+  }
+  async updateCollectionSongFeatures(id: string, songKey: string, patch: Partial<CollectionSong>) {
+    const row: Record<string, unknown> = {};
+    if (patch.features !== undefined) row.features = patch.features;
+    if (patch.year !== undefined) row.year = patch.year;
+    if (patch.cover !== undefined) row.cover = patch.cover;
+    if (patch.deezerId !== undefined) row.deezer_id = patch.deezerId;
+    if (patch.artistDeezerId !== undefined) row.artist_deezer_id = patch.artistDeezerId;
+    if (Object.keys(row).length) await this.db.from("collection_songs").update(row).eq("collection_id", id).eq("song_key", songKey);
+  }
+  async markExported(id: string, songKeys: string[]) {
+    const now = new Date().toISOString();
+    for (let i = 0; i < songKeys.length; i += 200)
+      await this.db.from("collection_songs").update({ exported_at: now }).eq("collection_id", id).in("song_key", songKeys.slice(i, i + 200));
+  }
+  async collectionTosses(id: string) {
+    const { data } = await this.db.from("collection_tosses").select("song_key, artist, features, strong").eq("collection_id", id);
+    return (data ?? []).map((r) => ({ songKey: r.song_key, artist: r.artist, features: r.features, strong: r.strong }));
+  }
+  async addCollectionToss(id: string, toss: CollectionToss) {
+    await this.db
+      .from("collection_tosses")
+      .upsert({ collection_id: id, song_key: toss.songKey, artist: toss.artist, features: toss.features ?? null, strong: toss.strong });
   }
   async enArtistsInGenres(genres: string[], limit: number) {
     if (genres.length === 0) return [];

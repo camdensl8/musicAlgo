@@ -11,7 +11,7 @@ import { applyFeedback, buildProfile } from "./profile";
 import { parsePrompt } from "./prompt";
 import { buildContext, pickDiverse, scorePool, type Taste } from "./score";
 import type { Sources } from "./sources";
-import type { Store } from "./store";
+import type { CollectionSong, Store } from "./store";
 import { classifyTag, normalizeName, songKey } from "./tags";
 import type { CandidateStub, SessionState, Task, TrackFeatures, TrackRef, Verdict } from "./types";
 import { addTo, cosine, mean, merge, unit } from "./vectors";
@@ -31,9 +31,16 @@ const MAX_STUBS = 400;
 const MAX_PREFILTER_ARTISTS = 120;
 const FINAL_WAIT_MS = 60_000;
 
-export function newSession(id: string, prompt: string, seeds: TrackRef[], opts: { avoid?: string[]; recast?: number } = {}): SessionState {
+export function newSession(
+  id: string,
+  prompt: string,
+  seeds: TrackRef[],
+  opts: { avoid?: string[]; recast?: number; collectionId?: string; collectionName?: string } = {},
+): SessionState {
   return {
     id,
+    collectionId: opts.collectionId,
+    collectionName: opts.collectionName,
     avoid: opts.avoid ?? [],
     recast: opts.recast ?? 0,
     prompt,
@@ -94,7 +101,9 @@ async function stageResolve(s: SessionState, deps: Deps, timeLeft: () => number)
     await deps.store.addKnown(seed.key, seed.artist, seed.title);
   }
   const prompt = parsePrompt(s.prompt);
-  s.profile = buildProfile(s.seedFeatures, prompt);
+  // Fishing a collection: the whole collection shapes the station, not just the sampled bait.
+  const fromCollection = s.collectionId ? await collectionProfileSongs(s, deps, timeLeft) : [];
+  s.profile = buildProfile([...s.seedFeatures, ...fromCollection], prompt);
 
   // Candidate-generation tasks
   const tasks: Task[] = [];
@@ -125,6 +134,10 @@ async function stageCandidates(s: SessionState, deps: Deps, timeLeft: () => numb
   // Skip songs you tossed before and songs from earlier casts with this bait.
   for (const f of await deps.store.allFeedback()) if (f.verdict === "no") known.add(f.songKey);
   for (const k of s.avoid ?? []) known.add(k);
+  if (s.collectionId) {
+    for (const x of await deps.store.collectionSongs(s.collectionId)) known.add(x.songKey);
+    for (const x of await deps.store.collectionTosses(s.collectionId)) known.add(x.songKey);
+  }
   const blocked = await deps.store.blockedArtists();
   const seedKeys = new Set(s.seeds.map((x) => x.key));
   const byKey = new Map(s.stubs.map((x) => [x.key, x]));
@@ -287,7 +300,74 @@ async function stageEnrich(s: SessionState, deps: Deps, timeLeft: () => number) 
   }
 }
 
-async function loadTaste(store: Store): Promise<Taste | undefined> {
+/**
+ * For collection casts: the collection's songs as profile vectors. Songs the app has not analyzed yet
+ * (for example, imported ones) get analyzed a few at a time, and the results are saved back.
+ */
+async function collectionProfileSongs(s: SessionState, deps: Deps, timeLeft: () => number): Promise<TrackFeatures[]> {
+  const id = s.collectionId!;
+  const songs = await deps.store.collectionSongs(id);
+  const enLoaded = await deps.store.enLoaded();
+  // Save what we just learned about the bait songs.
+  for (const f of s.seedFeatures) {
+    const row = songs.find((x) => x.songKey === f.key);
+    if (row && !row.features && (Object.keys(f.style).length || Object.keys(f.genre).length)) {
+      row.features = { genre: f.genre, style: f.style, mood: f.mood };
+      row.year = f.year ?? row.year;
+      await deps.store.updateCollectionSongFeatures(id, f.key, { features: row.features, year: row.year, deezerId: f.deezerId, cover: f.cover });
+    }
+  }
+  let budget = 6;
+  for (const row of songs) {
+    if (row.features || budget <= 0 || timeLeft() < 6000) continue;
+    budget--;
+    const f = await enrichTrack(deps.sources, deps.store, { artist: row.artist, title: row.title, coSim: 1, via: ["collection"] }, undefined, {
+      credits: false,
+      enLoaded,
+    }).catch(() => null);
+    if (f) {
+      row.features = { genre: f.genre, style: f.style, mood: f.mood };
+      await deps.store.updateCollectionSongFeatures(id, row.songKey, {
+        features: row.features,
+        year: f.year ?? null,
+        deezerId: f.deezerId ?? null,
+        cover: f.cover ?? null,
+      });
+    }
+  }
+  const seedKeys = new Set(s.seedFeatures.map((f) => f.key));
+  return songs
+    .filter((x) => x.features && !seedKeys.has(x.songKey))
+    .map((x) => ({
+      ...emptyFeatures({ key: x.songKey, artist: x.artist, title: x.title, year: x.year ?? undefined }),
+      genre: x.features!.genre,
+      style: x.features!.style,
+      mood: x.features!.mood,
+    }));
+}
+
+async function loadTaste(store: Store, s?: SessionState): Promise<Taste | undefined> {
+  if (s?.collectionId) return collectionTaste(store, s.collectionId);
+  return globalTaste(store);
+}
+
+/** A collection's taste: its songs are the likes, its tosses the dislikes; Trophy / Toss far artists apply everywhere. */
+async function collectionTaste(store: Store, id: string): Promise<Taste | undefined> {
+  const [songs, tosses, global] = await Promise.all([store.collectionSongs(id), store.collectionTosses(id), globalTaste(store)]);
+  const vec = (f: { genre: Record<string, number>; style: Record<string, number> }) => merge(merge({}, f.genre), f.style);
+  const pos = songs.filter((x) => x.features).map((x) => vec(x.features!));
+  const neg = tosses.filter((x) => x.features).flatMap((x) => Array(x.strong ? 2 : 1).fill(vec(x.features!)));
+  if (pos.length + neg.length === 0) return global;
+  return {
+    pos: mean(pos),
+    neg: mean(neg),
+    count: pos.length + neg.length,
+    favorArtists: global?.favorArtists ?? new Set(),
+    avoidArtists: new Set([...(global?.avoidArtists ?? []), ...tosses.filter((x) => x.strong).map((x) => normalizeName(x.artist))]),
+  };
+}
+
+async function globalTaste(store: Store): Promise<Taste | undefined> {
   const rows = await store.allFeedback();
   const vec = (r: (typeof rows)[number]) => merge(merge({}, r.features?.genre ?? {}), r.features?.style ?? {});
   const times = (r: (typeof rows)[number]) => (r.features?.strength === 2 ? 2 : 1);
@@ -301,7 +381,7 @@ async function loadTaste(store: Store): Promise<Taste | undefined> {
 async function context(s: SessionState, deps: Deps, profile = s.profile!) {
   const pool = Object.values(s.enriched);
   const enInfo = await deps.store.enGenreInfo([...new Set([...profile.en, ...pool.flatMap((t) => t.en)])]);
-  return { pool, ctx: buildContext(profile, [...pool, ...s.seedFeatures], enInfo, await loadTaste(deps.store)) };
+  return { pool, ctx: buildContext(profile, [...pool, ...s.seedFeatures], enInfo, await loadTaste(deps.store, s)) };
 }
 
 async function buildRound(s: SessionState, deps: Deps) {
@@ -428,15 +508,40 @@ export async function recordVerdict(s: SessionState, key: string, verdict: Verdi
   s.verdicts[key] = verdict;
   const isStrong = strong && (verdict === "yes" || verdict === "no");
   (s.strong ??= {})[key] = isStrong;
-  // "Already threw back" is stored as a dislike; "already caught" as a known song you like.
-  await store.addFeedback(s.id, {
-    songKey: key,
+  const features = { genre: t.genre, style: t.style, mood: t.mood };
+
+  if (s.collectionId) {
+    // Fishing a collection: keeps (and songs you already have and like) go into it, tosses go on its own no-list.
+    if (verdict === "yes" || verdict === "known") await store.addCollectionSongs(s.collectionId, [collectionSongFrom(t, verdict === "yes" ? "keep" : "caught")]);
+    else await store.addCollectionToss(s.collectionId, { songKey: key, artist: t.artist, features, strong: isStrong });
+    // Only Trophy / Toss far reach your overall taste.
+    if (isStrong) await store.addFeedback(s.id, { songKey: key, artist: t.artist, title: t.title, verdict: verdict === "yes" ? "yes" : "no", features: { ...features, strength: 2 } });
+  } else {
+    // "Already threw back" is stored as a dislike; "already caught" as a known song you like.
+    await store.addFeedback(s.id, {
+      songKey: key,
+      artist: t.artist,
+      title: t.title,
+      verdict: verdict === "known_no" ? "no" : verdict,
+      features: { ...features, ...(isStrong ? { strength: 2 } : {}) },
+    });
+  }
+  if (verdict !== "no") await store.addKnown(key, t.artist, t.title);
+}
+
+export function collectionSongFrom(t: TrackFeatures, source: string): CollectionSong {
+  return {
+    songKey: t.key,
     artist: t.artist,
     title: t.title,
-    verdict: verdict === "known_no" ? "no" : verdict,
-    features: { genre: t.genre, style: t.style, mood: t.mood, ...(isStrong ? { strength: 2 } : {}) },
-  });
-  if (verdict !== "no") await store.addKnown(key, t.artist, t.title);
+    album: t.album ?? null,
+    year: t.year ?? null,
+    cover: t.cover ?? null,
+    deezerId: t.deezerId ?? null,
+    artistDeezerId: t.artistDeezerId ?? null,
+    features: { genre: t.genre, style: t.style, mood: t.mood },
+    source,
+  };
 }
 
 export function emptyFeatures(ref: TrackRef): TrackFeatures {
@@ -461,6 +566,8 @@ export function publicView(s: SessionState) {
     seeds: s.seeds,
     prompt: s.prompt,
     recast: s.recast ?? 0,
+    collectionId: s.collectionId ?? null,
+    collectionName: s.collectionName ?? null,
     round: s.stage === "round" || s.stage === "final" || s.stage === "done" ? s.round.slice(s.roundStart ?? 0).map(card).filter(Boolean) : [],
     hand: s.hands ?? 1,
     keptBefore: s.round.slice(0, s.roundStart ?? 0).filter((k) => s.verdicts[k] === "yes").length,

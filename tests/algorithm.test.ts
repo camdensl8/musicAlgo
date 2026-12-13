@@ -237,3 +237,44 @@ describe("another round and editing the catch", () => {
     expect(store.feedback.find((f) => f.songKey === victim)?.verdict).toBe("no");
   });
 });
+
+describe("collections", () => {
+  it("fishes a collection: its songs are bait and never come back; keeps go in; tosses stay local; export tracks new songs", async () => {
+    const { parseImport, pickBait, exportText } = await import("@/lib/collections");
+    const store = new MemoryStore();
+    const col = await store.createCollection("Crooners");
+    const pairs = parseImport('Track name,Artist name,Album\n"The Way You Look Tonight","Tony Bennett","Songbook"\n"Unforgettable","Nat King Cole","x"');
+    expect(pairs).toEqual([
+      { artist: "Tony Bennett", title: "The Way You Look Tonight" },
+      { artist: "Nat King Cole", title: "Unforgettable" },
+    ]);
+    expect(parseImport("Dean Martin - Sway")).toEqual([{ artist: "Dean Martin", title: "Sway" }]);
+    await store.addCollectionSongs(col.id, pairs.map((p) => ({ songKey: songKey(p.artist, p.title), ...p, source: "import" })));
+
+    const deps = { sources: fakeSources(), store, roundSize: 3, playlistSize: 5 };
+    let s = newSession("col-1", "", pickBait(await store.collectionSongs(col.id)), { collectionId: col.id, collectionName: col.name });
+    for (let i = 0; i < 8 && s.stage !== "round"; i++) s = await advance(s, deps);
+    expect(s.stage).toBe("round");
+    const inCollection = new Set((await store.collectionSongs(col.id)).map((x) => x.songKey));
+    for (const k of s.round) expect(inCollection.has(k)).toBe(false);
+
+    const [k1, k2] = s.round;
+    await recordVerdict(s, k1, "yes", store);
+    if (k2) await recordVerdict(s, k2, "no", store);
+    const after = await store.collectionSongs(col.id);
+    expect(after.some((x) => x.songKey === k1 && x.source === "keep")).toBe(true);
+    if (k2) {
+      expect((await store.collectionTosses(col.id)).some((x) => x.songKey === k2)).toBe(true);
+      expect(store.feedback.some((f) => f.songKey === k2)).toBe(false); // a normal toss stays with this collection
+    }
+    // Imported songs got analyzed for the station along the way.
+    expect(after.filter((x) => x.features).length).toBeGreaterThan(0);
+
+    // Export: everything is new at first; after exporting, only later additions are new.
+    const fresh = (await store.collectionSongs(col.id)).filter((x) => !x.exportedAt);
+    expect(fresh.length).toBe(after.length);
+    await store.markExported(col.id, fresh.map((x) => x.songKey));
+    expect((await store.listCollections())[0].newCount).toBe(0);
+    expect(exportText(after.slice(0, 1))).toMatch(/ - /);
+  });
+});
