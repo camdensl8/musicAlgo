@@ -1,3 +1,13 @@
+/** Accept the Supabase URL with or without extra paths like /rest/v1/ (keep only https://<project>.supabase.co). */
+export function supabaseOrigin(raw: string | undefined): string {
+  if (!raw) return "";
+  try {
+    return new URL(raw.trim()).origin;
+  } catch {
+    return raw.trim();
+  }
+}
+
 function num(name: string, fallback: number): number {
   const v = process.env[name];
   const n = v ? Number(v) : NaN;
@@ -8,8 +18,8 @@ export const config = {
   lastfmKey: process.env.LASTFM_API_KEY ?? "",
   discogsToken: process.env.DISCOGS_TOKEN ?? "",
   contactEmail: process.env.CONTACT_EMAIL ?? "",
-  supabaseUrl: process.env.SUPABASE_URL ?? "",
-  supabaseKey: process.env.SUPABASE_SERVICE_ROLE_KEY ?? "",
+  supabaseUrl: supabaseOrigin(process.env.SUPABASE_URL),
+  supabaseKey: (process.env.SUPABASE_SERVICE_ROLE_KEY ?? "").trim(),
   passcode: process.env.APP_PASSCODE ?? "",
   workBudgetMs: num("WORK_BUDGET_MS", 8000),
   roundSize: num("ROUND_SIZE", 8),

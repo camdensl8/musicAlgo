@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { userAgent } from "@/lib/config";
+import { supabaseOrigin, userAgent } from "@/lib/config";
 
 export const dynamic = "force-dynamic";
 
@@ -36,7 +36,7 @@ export async function GET() {
       })
     : { status: "missing" };
   if (env.SUPABASE_URL && env.SUPABASE_SERVICE_ROLE_KEY) {
-    checks.supabase = await supabaseCheck(env.SUPABASE_URL, env.SUPABASE_SERVICE_ROLE_KEY);
+    checks.supabase = await supabaseCheck(supabaseOrigin(env.SUPABASE_URL), env.SUPABASE_SERVICE_ROLE_KEY);
   } else checks.supabase = { status: "missing" };
   checks.passcode = env.APP_PASSCODE ? { status: "ok" } : { status: "missing", detail: "site is open to anyone with the link" };
 
