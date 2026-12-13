@@ -111,6 +111,34 @@ describe("era filter", () => {
   });
 });
 
+describe("one song, no prompt", () => {
+  it("still deals cards when the bait has no genre or style data", async () => {
+    const store = new MemoryStore();
+    const base = fakeSources();
+    const bare = songKey(seed.artist, seed.title);
+    // The seed's tag sources all come back empty (MusicBrainz down, Discogs miss, no Last.fm).
+    const sources = {
+      ...base,
+      async trackInfo(a: string, t: string) {
+        return songKey(a, t) === bare ? null : base.trackInfo(a, t);
+      },
+      async artistTags(a: string) {
+        return normalizeName(a) === normalizeName(seed.artist) ? [] : base.artistTags(a);
+      },
+      async mbByIsrc() {
+        return null;
+      },
+      async discogsSearch(a: string, t: string) {
+        return songKey(a, t) === bare ? null : base.discogsSearch(a, t);
+      },
+    };
+    let s = newSession("one-1", "", [seed]);
+    for (let i = 0; i < 10 && s.stage !== "round"; i++) s = await advance(s, { sources, store, roundSize: 4 });
+    expect(s.stage).toBe("round");
+    expect(s.round.length).toBeGreaterThan(0);
+  });
+});
+
 describe("pipeline end to end", () => {
   it("builds a round, takes keep/toss, and produces a playlist without tossed artists", async () => {
     const store = new MemoryStore();

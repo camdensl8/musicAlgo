@@ -189,7 +189,10 @@ export function scoreTrack(t: TrackFeatures, ctx: ScoreContext): ScoreBreakdown 
   // Gate: genre + style (+ Every Noise). Mood never gates.
   const gw = weights.gateLayer;
   const gate = ce === null ? gw.genre * cg + gw.style * cs : (gw.genre * cg + gw.style * cs + gw.en * ce) / (gw.genre + gw.style + gw.en);
-  let passed = gate >= ctx.gateThreshold;
+  // With no genre or style for the bait (one song, no description, and the tag sources came back empty),
+  // there is no lane to gate on: let everything through and let similarity and co-occurrence rank it.
+  const noLane = isEmpty(ctx.pGenre) && isEmpty(ctx.pStyle) && ce === null;
+  let passed = noLane || gate >= ctx.gateThreshold;
   if (!passed) reasons.push("outside the station's genre lane");
 
   // Year window: a hard limit only when both years are confirmed original release dates.
