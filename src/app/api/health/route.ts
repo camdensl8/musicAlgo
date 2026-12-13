@@ -29,7 +29,7 @@ export async function GET() {
     : { status: "missing", detail: "optional: stations work without it, but Last.fm adds similar songs and mood tags" };
   checks.contactEmail = env.CONTACT_EMAIL ? { status: "ok" } : { status: "missing" };
   checks.musicbrainz = env.CONTACT_EMAIL
-    ? await probe("https://musicbrainz.org/ws/2/isrc/USCA20300966?fmt=json")
+    ? await probe("https://musicbrainz.org/ws/2/artist/?query=artist:%22frank%20sinatra%22&limit=1&fmt=json")
     : { status: "missing", detail: "needs CONTACT_EMAIL" };
   checks.discogs = env.DISCOGS_TOKEN
     ? await probe("https://api.discogs.com/database/search?artist=Frank%20Sinatra&track=Summer%20Wind&type=release&per_page=1", {
