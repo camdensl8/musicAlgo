@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { CollectionDetail, CollectionsList, SaveToCollection } from "./collections-ui";
+import { Corners, HomeScreen, cardIndex } from "./home-ui";
 
 type Verdict = "yes" | "no" | "known" | "known_no";
 interface Card {
@@ -43,7 +44,7 @@ interface View {
   round: Card[];
   playlist: Card[];
 }
-type Phase = "rig" | "casting" | "hand" | "reeling" | "catch" | "collections" | "collection";
+type Phase = "home" | "rig" | "casting" | "hand" | "reeling" | "catch" | "collections" | "collection";
 
 const SESSION_KEY = "musicAlgo.session";
 const store = {
@@ -81,7 +82,7 @@ function phaseFor(stage: string): Phase {
 }
 
 export default function Home() {
-  const [phase, setPhase] = useState<Phase>("rig");
+  const [phase, setPhase] = useState<Phase>("home");
   const [view, setView] = useState<View | null>(null);
   const [error, setError] = useState<string | null>(null);
   const alive = useRef(true);
@@ -130,17 +131,33 @@ export default function Home() {
     }
   }, []);
 
-  // Resume a session after a refresh.
-  useEffect(() => {
-    const id = store.get();
-    if (!id) return;
+  // The last cast, offered on the home page after a refresh.
+  const [lastSession, setLastSession] = useState<string | null>(null);
+  useEffect(() => setLastSession(store.get()), []);
+
+  /** Open a past or unfinished cast from the home page. */
+  const openSession = async (id: string) => {
+    stopAudio();
+    setError(null);
+    setView(null);
+    store.set(id);
     setPhase("casting");
-    pump(id).catch((e) => {
+    try {
+      await pump(id);
+    } catch (e) {
       store.set(null);
-      setPhase("rig");
+      setLastSession(null);
+      setPhase("home");
       setError(e instanceof Error && e.message !== "Session not found" ? e.message : null);
-    });
-  }, [pump]);
+    }
+  };
+
+  const goHome = () => {
+    stopAudio();
+    setLastSession(store.get());
+    setRigStart(null);
+    setPhase("home");
+  };
 
   const cast = async (prompt: string, seeds: Seed[], previousId?: string) => {
     setError(null);
@@ -171,11 +188,8 @@ export default function Home() {
 
   const [rigStart, setRigStart] = useState<{ prompt: string; seeds: Seed[] } | null>(null);
   const [openCollection, setOpenCollection] = useState<string | null>(null);
-  const [backTo, setBackTo] = useState<Phase>("rig");
-
   const showCollections = () => {
     stopAudio();
-    setBackTo(phase === "catch" ? "catch" : "rig");
     setPhase("collections");
   };
 
@@ -244,6 +258,13 @@ export default function Home() {
     if (!view) return;
     stopAudio();
     store.set(null);
+    if (view.collectionId) {
+      // A collection's prompt lives on its page, next to "Fish this collection".
+      setOpenCollection(view.collectionId);
+      setView(null);
+      setPhase("collection");
+      return;
+    }
     setRigStart({ prompt: view.prompt ?? "", seeds: view.seeds });
     setView(null);
     setError(null);
@@ -252,11 +273,29 @@ export default function Home() {
 
   return (
     <main className="app">
-      <div className="wordmark">musicAlgo</div>
-      {(phase === "rig" || phase === "catch") && (
-        <button className="btn btn-ghost nav-btn" onClick={showCollections}>
-          Collections
+      <button className="wordmark" onClick={goHome}>
+        musicAlgo
+      </button>
+      {phase !== "home" && phase !== "casting" && phase !== "reeling" && (
+        <button className="btn btn-ghost nav-btn" onClick={goHome}>
+          Home
         </button>
+      )}
+      {phase === "home" && (
+        <HomeScreen
+          lastSession={lastSession}
+          onNewCast={() => {
+            setRigStart(null);
+            setPhase("rig");
+          }}
+          onOpenSession={openSession}
+          onCollections={showCollections}
+          onOpenCollection={(id) => {
+            setOpenCollection(id);
+            setPhase("collection");
+          }}
+          onFishCollection={(id) => fishCollection(id)}
+        />
       )}
       {phase === "collections" && (
         <CollectionsList
@@ -265,7 +304,7 @@ export default function Home() {
             setPhase("collection");
           }}
           onFish={(id) => fishCollection(id)}
-          onBack={() => setPhase(backTo === "catch" && view ? "catch" : "rig")}
+          onBack={goHome}
         />
       )}
       {phase === "collection" && openCollection && (
@@ -588,11 +627,11 @@ function Hand({
             return (
               <article
                 key={c.key}
-                className="card paper idle"
+                className={`card pcard idle ${cardIndex(cards.indexOf(c), c.key).red ? "red" : "black"}`}
                 style={{ transform: `translateX(${off * 46}px) rotate(${off * 6}deg)`, zIndex: 10 + i }}
                 aria-hidden="true"
               >
-                <CardFace card={c} playing={false} onPlay={() => {}} />
+                <CardFace card={c} index={cards.indexOf(c)} playing={false} onPlay={() => {}} />
               </article>
             );
           })}
@@ -603,7 +642,7 @@ function Hand({
           return (
             <article
               key={c.key}
-              className={`card paper active ${drag && isActive ? "dragging" : ""} ${ex ? `exit-${ex}` : ""}`}
+              className={`card pcard ${cardIndex(cards.indexOf(c), c.key).red ? "red" : "black"} active ${drag && isActive ? "dragging" : ""} ${ex ? `exit-${ex}` : ""}`}
               style={style}
               onPointerDown={(e) => {
                 if (!isActive || (e.target as HTMLElement).closest("button")) return;
@@ -630,6 +669,7 @@ function Hand({
               </span>
               <CardFace
                 card={c}
+                index={cards.indexOf(c)}
                 playing={playing === c.key}
                 onPlay={() => {
                   engaged.current = true;
@@ -696,14 +736,17 @@ function Hand({
               Recast, same bait
             </button>
             <button className="btn btn-ghost" onClick={onChangeBait}>
-              Change bait
+              Tweak prompt
             </button>
           </div>
         </div>
       )}
       {!allDone && pending.length > 0 && (
         <div className="more-menu">
-          <button className="btn btn-ghost" style={{ padding: "8px 14px", fontSize: 14 }} onClick={finish}>
+          <button className="btn btn-ghost small-btn" onClick={onChangeBait} title="Back to setup with this prompt and bait filled in">
+            Tweak prompt
+          </button>
+          <button className="btn btn-ghost small-btn" onClick={finish}>
             Reel in now
           </button>
         </div>
@@ -721,9 +764,11 @@ function Hand({
   );
 }
 
-function CardFace({ card, playing, onPlay, onBlock }: { card: Card; playing: boolean; onPlay: () => void; onBlock?: () => void }) {
+function CardFace({ card, index, playing, onPlay, onBlock }: { card: Card; index: number; playing: boolean; onPlay: () => void; onBlock?: () => void }) {
+  const idx = cardIndex(index, card.key);
   return (
     <>
+      <Corners rank={idx.rank} suit={idx.suit} />
       <div className="art">
         {card.cover ? <img src={card.cover.replace("250x250", "500x500")} alt="" draggable={false} /> : null}
         {card.preview && (
@@ -873,7 +918,7 @@ function Catch({
           Recast, same bait
         </button>
         <button className="btn btn-ghost" onClick={onChangeBait}>
-          Change bait
+          Tweak prompt
         </button>
         <button className="btn btn-ghost" onClick={onReset}>
           New cast

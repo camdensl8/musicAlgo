@@ -37,10 +37,28 @@ export async function GET() {
     : { status: "missing" };
   if (env.SUPABASE_URL && env.SUPABASE_SERVICE_ROLE_KEY) {
     checks.supabase = await supabaseCheck(supabaseOrigin(env.SUPABASE_URL), env.SUPABASE_SERVICE_ROLE_KEY);
+    checks.collections = await tableCheck(supabaseOrigin(env.SUPABASE_URL), env.SUPABASE_SERVICE_ROLE_KEY);
   } else checks.supabase = { status: "missing" };
   checks.passcode = env.APP_PASSCODE ? { status: "ok" } : { status: "missing", detail: "site is open to anyone with the link" };
 
   return NextResponse.json({ checks });
+}
+
+/** Collections need the tables from supabase/migrations/0002_collections.sql. */
+async function tableCheck(url: string, key: string): Promise<Check> {
+  try {
+    const res = await fetch(`${url.trim().replace(/\/$/, "")}/rest/v1/collections?select=id&limit=1`, {
+      headers: { apikey: key.trim(), Authorization: `Bearer ${key.trim()}` },
+      cache: "no-store",
+    });
+    if (res.ok) return { status: "ok" };
+    const text = await res.text();
+    if (res.status === 404 || /does not exist|PGRST205|schema cache/i.test(text))
+      return { status: "missing", detail: "run supabase/migrations/0002_collections.sql in the Supabase SQL editor" };
+    return { status: "error", detail: `HTTP ${res.status}: ${text.slice(0, 160)}` };
+  } catch (e) {
+    return { status: "error", detail: e instanceof Error ? e.message : String(e) };
+  }
 }
 
 /** Describes what kind of key and URL were entered (never their values) and why a query fails. */

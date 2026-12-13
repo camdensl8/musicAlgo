@@ -10,6 +10,19 @@ export interface FeedbackRow {
   features?: { genre: SparseVec; style: SparseVec; mood: SparseVec; strength?: number }; // strength 2 = Trophy / Toss far
 }
 
+/** A short summary of a past cast, for the home page. */
+export interface SessionSummary {
+  id: string;
+  prompt: string;
+  stage: string;
+  seeds: { artist: string; title: string }[];
+  songs: number; // playlist length once reeled in
+  kept: number;
+  collectionName?: string;
+  recast?: number;
+  updatedAt: string;
+}
+
 export interface Collection {
   id: string;
   name: string;
@@ -60,6 +73,9 @@ export interface Store {
   addKnown(songKey: string, artist: string, title: string): Promise<void>;
   blockedArtists(): Promise<Set<string>>;
   blockArtist(artistKey: string, artist: string): Promise<void>;
+  listBlocked(): Promise<{ key: string; artist: string }[]>;
+  unblockArtist(artistKey: string): Promise<void>;
+  recentSessions(limit: number): Promise<SessionSummary[]>;
   enGenresForArtists(artistKeys: string[]): Promise<Record<string, string[]>>;
   enGenreInfo(genres: string[]): Promise<Record<string, EnGenre>>;
   enLoaded(): Promise<boolean>;
@@ -188,7 +204,19 @@ export class MemoryStore implements Store {
   }
   async blockArtist(artistKey: string, artist: string) {
     this.blocked.set(artistKey, artist);
+  }  async listBlocked() {
+    return [...this.blocked.entries()].map(([key, artist]) => ({ key, artist })).sort((a, b) => a.artist.localeCompare(b.artist));
   }
+  async unblockArtist(artistKey: string) {
+    this.blocked.delete(artistKey);
+  }
+  async recentSessions(limit: number) {
+    return [...this.sessions.values()]
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .slice(0, limit)
+      .map((st) => summarize({ ...st, verdicts: st.verdicts, updatedAt: new Date(st.createdAt).toISOString() }));
+  }
+
   async enGenresForArtists(artistKeys: string[]) {
     const out: Record<string, string[]> = {};
     for (const k of artistKeys) {
@@ -289,6 +317,33 @@ export class SupabaseStore implements Store {
   }
   async blockArtist(artistKey: string, artist: string) {
     await this.db.from("blocklist").upsert({ artist_key: artistKey, artist });
+  }
+  async listBlocked() {
+    const { data } = await this.db.from("blocklist").select("artist_key, artist").order("artist");
+    return (data ?? []).map((r) => ({ key: r.artist_key as string, artist: r.artist as string }));
+  }
+  async unblockArtist(artistKey: string) {
+    await this.db.from("blocklist").delete().eq("artist_key", artistKey);
+  }
+  async recentSessions(limit: number) {
+    // Pull only the small fields out of each session blob.
+    const { data, error } = await this.db
+      .from("sessions")
+      .select("id, updated_at, prompt:state->>prompt, stage:state->>stage, seeds:state->seeds, playlist:state->playlist, verdicts:state->verdicts, collectionName:state->>collectionName, recast:state->>recast")
+      .order("updated_at", { ascending: false })
+      .limit(limit);
+    if (error) throw new Error(error.message);
+    return (data ?? []).map((r: Record<string, unknown>) => summarize({
+      id: r.id as string,
+      prompt: (r.prompt as string) ?? "",
+      stage: (r.stage as string) ?? "",
+      seeds: (r.seeds as { artist: string; title: string }[]) ?? [],
+      playlist: (r.playlist as string[]) ?? [],
+      verdicts: (r.verdicts as Record<string, string>) ?? {},
+      collectionName: (r.collectionName as string) ?? undefined,
+      recast: r.recast ? Number(r.recast) : undefined,
+      updatedAt: r.updated_at as string,
+    }));
   }
   async enGenresForArtists(artistKeys: string[]) {
     const out: Record<string, string[]> = {};
@@ -430,3 +485,27 @@ export function getStore(): Store {
 
 /** Your starter blocklist (also inserted by the database migration). */
 export const STARTER_BLOCKLIST = ["Shaboozey", "sombr"];
+
+function summarize(r: {
+  id: string;
+  prompt: string;
+  stage: string;
+  seeds: { artist: string; title: string }[];
+  playlist: string[];
+  verdicts: Record<string, string>;
+  collectionName?: string;
+  recast?: number;
+  updatedAt: string;
+}): SessionSummary {
+  return {
+    id: r.id,
+    prompt: r.prompt,
+    stage: r.stage,
+    seeds: r.seeds.map((x) => ({ artist: x.artist, title: x.title })),
+    songs: r.playlist.length,
+    kept: Object.values(r.verdicts).filter((v) => v === "yes").length,
+    collectionName: r.collectionName,
+    recast: r.recast,
+    updatedAt: r.updatedAt,
+  };
+}
