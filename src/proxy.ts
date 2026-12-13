@@ -12,5 +12,5 @@ export async function proxy(req: NextRequest) {
 
 export const config = {
   // Everything except the login page, its API, Next internals and static files.
-  matcher: ["/((?!login|api/login|_next/static|_next/image|favicon.ico|scene/).*)"],
+  matcher: ["/((?!login|api/login|api/health|_next/static|_next/image|favicon.ico|scene/).*)"],
 };
