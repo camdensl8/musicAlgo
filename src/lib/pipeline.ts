@@ -295,7 +295,8 @@ async function stageEnrich(s: SessionState, deps: Deps, timeLeft: () => number) 
   const count = Object.keys(s.enriched).length;
   if (s.stage === "enrich") {
     s.message = `Waiting for a bite: ${count} songs inspected`;
-    const ready = count >= Math.max(roundSize * 3, 24) || s.queue.length === 0;
+    const playable = Object.values(s.enriched).filter((t) => t.deezerId).length;
+    const ready = (count >= Math.max(roundSize * 3, 24) && playable >= roundSize * 2) || s.queue.length === 0;
     if (ready) await buildRound(s, deps);
   }
 }
@@ -390,11 +391,7 @@ async function buildRound(s: SessionState, deps: Deps) {
   const scored = scorePool(pool, ctx, roundSize * 2);
   for (const x of scored) s.why[x.t.key] = x.s.reasons.filter((r) => !r.startsWith("outside")).slice(0, 2);
   s.round = pickDiverse(scored, roundSize, { requirePreview: true }).map((x) => x.t.key);
-  if (s.round.length < roundSize) {
-    // Not enough songs with previews: fill with the best remaining.
-    const extra = pickDiverse(scored, roundSize - s.round.length, { exclude: new Set(s.round) });
-    s.round.push(...extra.map((x) => x.t.key));
-  }
+  // Only songs that can play a preview are dealt. A short hand beats a silent card.
   s.stage = "round";
   s.message = s.round.length ? "Fish on. Keep or toss." : "No bites this time. Try different seeds.";
 }
@@ -461,11 +458,8 @@ export async function dealAnotherRound(s: SessionState, deps: Deps): Promise<Ses
 
   const scored = scorePool(pool, ctx, roundSize * 2);
   for (const x of scored) if (!exclude.has(x.t.key)) s.why[x.t.key] = x.s.reasons.filter((r) => !r.startsWith("outside")).slice(0, 2);
-  let next = pickDiverse(scored, roundSize, { requirePreview: true, exclude }).map((x) => x.t.key);
-  if (next.length < roundSize) {
-    const more = pickDiverse(scored, roundSize - next.length, { exclude: new Set([...exclude, ...next]) });
-    next = [...next, ...more.map((x) => x.t.key)];
-  }
+  const picked = pickDiverse(scored, roundSize, { requirePreview: true, exclude }).map((x) => x.t.key);
+  const next = picked; // only playable songs; a short hand beats a silent card
   s.roundStart = s.round.length;
   s.round.push(...next);
   s.hands = (s.hands ?? 1) + 1;
@@ -553,7 +547,9 @@ export function publicView(s: SessionState) {
   const card = (key: string) => {
     const t = s.enriched[key];
     if (!t) return null;
-    return { key, title: t.title, artist: t.artist, album: t.album, year: t.year, preview: t.preview, cover: t.cover, verdict: s.verdicts[key] ?? null, strong: !!s.strong?.[key], why: s.why?.[key] ?? [] };
+    // Deezer preview links expire after a few minutes, so cards point at /api/preview, which fetches a fresh one on play.
+    const preview = t.deezerId ? `/api/preview/${t.deezerId}` : null;
+    return { key, title: t.title, artist: t.artist, album: t.album, year: t.year, preview, cover: t.cover, verdict: s.verdicts[key] ?? null, strong: !!s.strong?.[key], why: s.why?.[key] ?? [] };
   };
   const progress =
     s.stage === "done" ? 1 : s.stage === "round" ? 0.75 : s.stage === "enrich" ? 0.4 + 0.35 * Math.min(1, Object.keys(s.enriched).length / 24) : s.stage === "prefilter" ? 0.3 : s.stage === "candidates" ? 0.15 : 0.05;

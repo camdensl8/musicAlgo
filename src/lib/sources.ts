@@ -150,9 +150,17 @@ export function liveSources(store: Store): Sources {
     async findTrack(artist, title) {
       const q = `artist:"${artist.replace(/"/g, "")}" track:"${title.replace(/"/g, "")}"`;
       const b = await dz(`/search?q=${encodeURIComponent(q)}&limit=5`, 30);
-      const hits = arr(b?.data).map(toDeezer);
       const want = normalizeName(artist);
-      return hits.find((h) => normalizeName(h.artist) === want) ?? hits[0] ?? null;
+      const wantTitle = normalizeName(title);
+      let hits = arr(b?.data).map(toDeezer);
+      if (hits.length === 0) {
+        // Strict field search missed (punctuation, "feat.", remaster suffixes): try a plain search and match by name.
+        const loose = await dz(`/search?q=${encodeURIComponent(`${artist} ${title}`)}&limit=10`, 30);
+        hits = arr(loose?.data)
+          .map(toDeezer)
+          .filter((h) => normalizeName(h.artist) === want || normalizeName(h.title) === wantTitle);
+      }
+      return hits.find((h) => normalizeName(h.artist) === want && normalizeName(h.title) === wantTitle) ?? hits.find((h) => normalizeName(h.artist) === want) ?? hits[0] ?? null;
     },
     async trackDetail(id) {
       const b = await dz(`/track/${id}`, 90);

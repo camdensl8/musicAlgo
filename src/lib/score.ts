@@ -291,7 +291,7 @@ export function scorePool(pool: TrackFeatures[], ctx: ScoreContext, minPassing: 
  */
 export function pickDiverse(scored: Scored[], k: number, opts: { requirePreview?: boolean; exclude?: Set<string> } = {}): Scored[] {
   const lambda = weights.mmrLambda;
-  const pool = scored.filter((x) => x.s.passed && !opts.exclude?.has(x.t.key) && (!opts.requirePreview || x.t.preview));
+  const pool = scored.filter((x) => x.s.passed && !opts.exclude?.has(x.t.key) && (!opts.requirePreview || x.t.deezerId));
   const picked: Scored[] = [];
   const perArtist: Record<string, number> = {};
   const vec = (t: TrackFeatures) => merge(merge({}, t.genre), t.style);

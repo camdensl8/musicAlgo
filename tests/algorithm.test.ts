@@ -121,6 +121,8 @@ describe("pipeline end to end", () => {
     const view = publicView(s);
     expect(view.round.length).toBeGreaterThan(0);
     const roundArtists = view.round.map((c) => c!.artist);
+    // Every card can play: previews go through /api/preview so the link is fresh.
+    for (const c of view.round) expect(c!.preview).toMatch(/^\/api\/preview\/\d+$/);
     expect(roundArtists).not.toContain("Marvin Gaye");
 
     // Keep the first card, toss the second, already know the third.
