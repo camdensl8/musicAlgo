@@ -244,7 +244,13 @@ textarea.input { resize: vertical; min-height: 64px; }
 }
 .act.toss { background: #fff6ea; color: var(--rust); }
 .act.keep { background: var(--pine-deep); color: #fffaf0; }
-.act.known { background: rgba(255, 250, 240, 0.85); color: var(--ink-soft); font-size: 13px; padding: 9px 14px; font-weight: 600; }
+.act.known { background: rgba(255, 250, 240, 0.85); color: var(--ink-soft); font-size: 13px; padding: 9px 14px; font-weight: 600; white-space: nowrap; }
+.act-pair { display: flex; flex-direction: column; gap: 6px; }
+@media (max-width: 520px) {
+  .actions { gap: 8px; }
+  .act { padding: 11px 16px; }
+  .act.known { font-size: 12px; padding: 7px 10px; }
+}
 
 .creel {
   position: fixed; right: 18px; bottom: 16px; width: 92px; z-index: 55;
@@ -283,7 +289,9 @@ textarea.input { resize: vertical; min-height: 64px; }
 @media (max-width: 640px) {
   .panel, .catch { margin-top: 70px; padding: 20px; }
   .card h2 { font-size: 19px; }
-  .creel { width: 70px; }
+  .card.active { bottom: calc(var(--w) * 0.12 + 96px); }
+  .creel { width: 54px; right: 10px; bottom: 104px; }
+  .creel .count { min-width: 24px; height: 24px; font-size: 13px; top: -8px; }
   .table-top { top: 56px; font-size: 16px; }
 }
 @media (prefers-reduced-motion: reduce) {

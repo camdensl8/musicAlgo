@@ -1,7 +1,11 @@
 /** Sparse vector: tag -> weight. */
 export type SparseVec = Record<string, number>;
 
-export type Verdict = "yes" | "no" | "known";
+/**
+ * yes = keep, no = toss,
+ * known = already caught (know it, like it), known_no = already threw back (know it, don't like it)
+ */
+export type Verdict = "yes" | "no" | "known" | "known_no";
 
 /** A song as the UI sees it. */
 export interface TrackRef {

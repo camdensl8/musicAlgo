@@ -13,7 +13,7 @@ import { buildContext, pickDiverse, scorePool, type Taste } from "./score";
 import type { Sources } from "./sources";
 import type { Store } from "./store";
 import { classifyTag, normalizeName, songKey } from "./tags";
-import type { CandidateStub, SessionState, Task, TrackFeatures, TrackRef } from "./types";
+import type { CandidateStub, SessionState, Task, TrackFeatures, TrackRef, Verdict } from "./types";
 import { addTo, cosine, mean, merge, unit } from "./vectors";
 
 export interface Deps {
@@ -284,7 +284,7 @@ async function stageEnrich(s: SessionState, deps: Deps, timeLeft: () => number) 
 async function loadTaste(store: Store): Promise<Taste | undefined> {
   const rows = await store.allFeedback();
   const vec = (r: (typeof rows)[number]) => merge(merge({}, r.features?.genre ?? {}), r.features?.style ?? {});
-  const pos = rows.filter((r) => r.verdict === "yes" && r.features).map(vec);
+  const pos = rows.filter((r) => (r.verdict === "yes" || r.verdict === "known") && r.features).map(vec);
   const neg = rows.filter((r) => r.verdict === "no" && r.features).map(vec);
   if (pos.length + neg.length === 0) return undefined;
   return { pos: mean(pos), neg: mean(neg), count: pos.length + neg.length };
@@ -319,9 +319,11 @@ async function stageFinal(s: SessionState, deps: Deps, now: () => number) {
     s.message = `Reeling in: ${s.queue.length} songs still on the line`;
     return;
   }
-  const kept = s.round.filter((k) => s.verdicts[k] === "yes").map((k) => s.enriched[k]).filter(Boolean);
-  const tossed = s.round.filter((k) => s.verdicts[k] === "no").map((k) => s.enriched[k]).filter(Boolean);
-  const profile = applyFeedback(s.profile!, kept, tossed);
+  const pick = (...v: Verdict[]) => s.round.filter((k) => v.includes(s.verdicts[k])).map((k) => s.enriched[k]).filter(Boolean);
+  const kept = pick("yes");
+  const tossed = pick("no", "known_no");
+  // Songs you already know and like steer the station too, but stay out of the playlist.
+  const profile = applyFeedback(s.profile!, [...kept, ...pick("known")], tossed);
 
   const { pool, ctx } = await context(s, deps, profile);
   const tossedArtists = new Set(tossed.map((t) => normalizeName(t.artist)));
@@ -341,15 +343,16 @@ async function stageFinal(s: SessionState, deps: Deps, now: () => number) {
 
 /* ---------------- feedback from the keep/toss round ---------------- */
 
-export async function recordVerdict(s: SessionState, key: string, verdict: "yes" | "no" | "known", store: Store) {
+export async function recordVerdict(s: SessionState, key: string, verdict: Verdict, store: Store) {
   const t = s.enriched[key];
   if (!t || !s.round.includes(key)) throw new Error("That card is not in this round");
   s.verdicts[key] = verdict;
+  // "Already threw back" is stored as a dislike; "already caught" as a known song you like.
   await store.addFeedback(s.id, {
     songKey: key,
     artist: t.artist,
     title: t.title,
-    verdict,
+    verdict: verdict === "known_no" ? "no" : verdict,
     features: { genre: t.genre, style: t.style, mood: t.mood },
   });
   if (verdict !== "no") await store.addKnown(key, t.artist, t.title);

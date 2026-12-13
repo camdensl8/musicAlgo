@@ -1,6 +1,6 @@
 # musicAlgo
 
-A personal music recommendation station. You describe the water, bait the hook with a few songs you love, and cast. The app deals you a hand of song cards over an oil-painted alpine lake: **keep** them into the creel or **toss** them into the lake. It then reels in a full playlist built around what you kept, ready to paste into Apple Music.
+A personal music recommendation station. You describe the water, bait the hook with a few songs you love, and cast. The app deals you a hand of song cards over an oil-painted alpine lake: **keep** them into the creel or **toss** them into the lake. Songs you already know get **Already caught** (you like it: steers the station, stays out of the playlist) or **Already threw back** (you don't: counts as a toss and never comes back). It then reels in a full playlist built around what you kept, ready to paste into Apple Music.
 
 It combines Pandora's approach (songs must match on musical attributes first) with Spotify's (co-listening finds the unexpected), and it costs $0 to run.
 

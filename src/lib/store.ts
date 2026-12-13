@@ -1,12 +1,12 @@
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { config } from "./config";
-import type { SessionState, SparseVec, Verdict } from "./types";
+import type { SessionState, SparseVec } from "./types";
 
 export interface FeedbackRow {
   songKey: string;
   artist: string;
   title: string;
-  verdict: Verdict;
+  verdict: "yes" | "no" | "known"; // as stored in the database
   features?: { genre: SparseVec; style: SparseVec; mood: SparseVec };
 }
 

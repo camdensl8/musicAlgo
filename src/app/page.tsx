@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
-type Verdict = "yes" | "no" | "known";
+type Verdict = "yes" | "no" | "known" | "known_no";
 interface Card {
   key: string;
   title: string;
@@ -369,7 +369,7 @@ function Hand({
     (card: Card, verdict: Verdict, alsoBlock = false) => {
       setExiting((e) => ({ ...e, [card.key]: verdict }));
       setDrag(null);
-      if (verdict === "no") {
+      if (verdict === "no" || verdict === "known_no") {
         setTimeout(() => {
           const id = Date.now();
           setSplashes((s) => [...s, { id, x: window.innerWidth * (0.22 + Math.random() * 0.2), y: window.innerHeight * (0.6 + Math.random() * 0.08) }]);
@@ -404,6 +404,7 @@ function Hand({
       if (e.key === "ArrowRight") decide(active, "yes");
       else if (e.key === "ArrowLeft") decide(active, "no");
       else if (e.key === "ArrowDown") decide(active, "known");
+      else if (e.key === "ArrowUp") decide(active, "known_no");
       else if (e.key === " ") {
         e.preventDefault();
         engaged.current = true;
@@ -461,7 +462,7 @@ function Hand({
           return (
             <article
               key={c.key}
-              className={`card paper active ${drag && isActive ? "dragging" : ""} ${ex ? `exit-${ex === "yes" ? "keep" : ex === "no" ? "toss" : "known"}` : ""}`}
+              className={`card paper active ${drag && isActive ? "dragging" : ""} ${ex ? `exit-${ex === "yes" ? "keep" : ex === "no" || ex === "known_no" ? "toss" : "known"}` : ""}`}
               style={style}
               onPointerDown={(e) => {
                 if (!isActive || (e.target as HTMLElement).closest("button")) return;
@@ -503,9 +504,14 @@ function Hand({
           <button className="act toss" onClick={() => decide(active, "no")}>
             Toss
           </button>
-          <button className="act known" onClick={() => decide(active, "known")}>
-            Already caught
-          </button>
+          <div className="act-pair">
+            <button className="act known" onClick={() => decide(active, "known_no")} title="You know it and don't like it">
+              Already threw back
+            </button>
+            <button className="act known" onClick={() => decide(active, "known")} title="You know it and like it">
+              Already caught
+            </button>
+          </div>
           <button className="act keep" onClick={() => decide(active, "yes")}>
             Keep
           </button>

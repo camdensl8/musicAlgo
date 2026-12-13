@@ -128,6 +128,8 @@ describe("pipeline end to end", () => {
     await recordVerdict(s, k1, "yes", store);
     if (k2) await recordVerdict(s, k2, "no", store);
     if (k3) await recordVerdict(s, k3, "known", store);
+    const k4 = s.round[3];
+    if (k4) await recordVerdict(s, k4, "known_no", store);
     s.finalRequested = true;
     s.stage = "final";
     for (let i = 0; i < 10 && s.stage !== "done"; i++) s = await advance(s, deps);
@@ -139,6 +141,11 @@ describe("pipeline end to end", () => {
     if (tossedArtist) expect(playlist.some((c) => c.artist === tossedArtist)).toBe(false);
     expect(playlist.some((c) => c.artist === "Marvin Gaye")).toBe(false);
     if (k3) expect(playlist.some((c) => c.key === k3)).toBe(false);
+    if (k4) {
+      expect(playlist.some((c) => c.key === k4)).toBe(false);
+      expect(store.feedback.find((f) => f.songKey === k4)?.verdict).toBe("no"); // counts as a dislike
+      expect((await store.knownKeys()).has(k4)).toBe(true); // and never comes back
+    }
     expect(new Set(playlist.map((c) => c.key)).size).toBe(playlist.length);
 
     // Known songs are remembered for next time.
