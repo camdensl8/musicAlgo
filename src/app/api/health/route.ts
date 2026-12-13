@@ -1,5 +1,4 @@
 import { NextResponse } from "next/server";
-import { createClient } from "@supabase/supabase-js";
 import { userAgent } from "@/lib/config";
 
 export const dynamic = "force-dynamic";
@@ -37,15 +36,65 @@ export async function GET() {
       })
     : { status: "missing" };
   if (env.SUPABASE_URL && env.SUPABASE_SERVICE_ROLE_KEY) {
-    try {
-      const db = createClient(env.SUPABASE_URL, env.SUPABASE_SERVICE_ROLE_KEY, { auth: { persistSession: false } });
-      const { count, error } = await db.from("blocklist").select("artist_key", { count: "exact", head: true });
-      checks.supabase = error ? { status: "error", detail: error.message } : { status: "ok", detail: `${count ?? 0} blocked artists` };
-    } catch (e) {
-      checks.supabase = { status: "error", detail: e instanceof Error ? e.message : String(e) };
-    }
+    checks.supabase = await supabaseCheck(env.SUPABASE_URL, env.SUPABASE_SERVICE_ROLE_KEY);
   } else checks.supabase = { status: "missing" };
   checks.passcode = env.APP_PASSCODE ? { status: "ok" } : { status: "missing", detail: "site is open to anyone with the link" };
 
   return NextResponse.json({ checks });
+}
+
+/** Describes what kind of key and URL were entered (never their values) and why a query fails. */
+function describeKey(key: string): string {
+  const k = key.trim();
+  if (k.startsWith("sb_secret_")) return "secret key";
+  if (k.startsWith("sb_publishable_")) return "publishable key (wrong one: use the secret key)";
+  const parts = k.split(".");
+  if (parts.length === 3) {
+    try {
+      const role = JSON.parse(Buffer.from(parts[1].replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("utf8")).role;
+      if (role === "service_role") return "service_role key";
+      if (role === "anon") return "anon key (wrong one: use the service_role / secret key)";
+      return `JWT with role ${role}`;
+    } catch {
+      return "unrecognized JWT";
+    }
+  }
+  return "unrecognized key format";
+}
+
+function describeUrl(raw: string): { ok: boolean; note: string } {
+  try {
+    const u = new URL(raw.trim());
+    if (!u.hostname.endsWith(".supabase.co")) return { ok: false, note: `host is ${u.hostname}, expected <project>.supabase.co` };
+    if (u.pathname !== "/" && u.pathname !== "") return { ok: false, note: `URL has an extra path (${u.pathname}); remove everything after .supabase.co` };
+    if (u.protocol !== "https:") return { ok: false, note: "URL should start with https://" };
+    return { ok: true, note: "URL looks right" };
+  } catch {
+    return { ok: false, note: "not a valid URL (should look like https://abcd.supabase.co)" };
+  }
+}
+
+async function supabaseCheck(url: string, key: string): Promise<Check> {
+  const u = describeUrl(url);
+  const k = describeKey(key);
+  if (!u.ok) return { status: "error", detail: `${u.note}; key: ${k}` };
+  try {
+    const res = await fetch(`${url.trim().replace(/\/$/, "")}/rest/v1/blocklist?select=artist_key&limit=5`, {
+      headers: { apikey: key.trim(), Authorization: `Bearer ${key.trim()}` },
+      cache: "no-store",
+    });
+    const text = await res.text();
+    if (!res.ok) {
+      let msg = text.slice(0, 200);
+      try {
+        const j = JSON.parse(text);
+        msg = [j.code, j.message, j.hint].filter(Boolean).join(" | ");
+      } catch {}
+      return { status: "error", detail: `HTTP ${res.status}: ${msg}; key: ${k}; ${u.note}` };
+    }
+    const rows = JSON.parse(text) as unknown[];
+    return { status: "ok", detail: `${rows.length} blocked artists; key: ${k}` };
+  } catch (e) {
+    return { status: "error", detail: `${e instanceof Error ? e.message : String(e)}; key: ${k}; ${u.note}` };
+  }
 }
