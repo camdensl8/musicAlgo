@@ -219,7 +219,8 @@ export function scoreTrack(t: TrackFeatures, ctx: ScoreContext): ScoreBreakdown 
   // With no genre or style for the bait (one song, no description, and the tag sources came back empty),
   // there is no lane to gate on: let everything through and let similarity and co-occurrence rank it.
   const noLane = isEmpty(ctx.pGenre) && isEmpty(ctx.pStyle) && ce === null;
-  let passed = noLane || gate >= ctx.gateThreshold;
+  const lanePassed = noLane || gate >= ctx.gateThreshold;
+  let passed = lanePassed;
   if (!passed) reasons.push("outside the station's genre lane");
 
   // Year window: a hard limit only when both years are confirmed original release dates.
@@ -293,7 +294,9 @@ export function scoreTrack(t: TrackFeatures, ctx: ScoreContext): ScoreBreakdown 
     if (names.length) reasons.push(`shares ${names.slice(0, 2).join(" and ")}`);
   }
 
-  return { total, attr, pers, co, taste, tacky: tacky.k, gate, passed, reasons };
+  // Failed only the genre lane (not the era, a prompt exclusion, or the blocklist).
+  const laneOnly = !lanePassed && hardOk(reasons);
+  return { total, attr, pers, co, taste, tacky: tacky.k, gate, passed, laneOnly, reasons };
 }
 
 export interface Scored {
@@ -312,7 +315,18 @@ export function scorePool(pool: TrackFeatures[], ctx: ScoreContext, minPassing: 
     if (passing >= minPassing || threshold <= weights.gateFloor) break;
     threshold = Math.max(weights.gateFloor, threshold - 0.02);
   }
+  // Nothing passes even at the loosest lane: the bait's genre data doesn't line up with anything found
+  // (an obscure artist, thin tags). Rather than "No bites", let lane-only failures through, ranked by
+  // similarity and co-occurrence. Only when nothing passes, so a short but on-genre hand is never padded
+  // with off-genre songs. Era, exclusions and the blocklist still hold.
+  if (!scored.some((x) => x.s.passed)) {
+    for (const x of scored) if (x.s.laneOnly) x.s.passed = true;
+  }
   return scored.sort((a, b) => b.s.total - a.s.total);
+}
+
+function hardOk(reasons: string[]): boolean {
+  return !reasons.some((r) => r.startsWith("year ") || r.includes("excluded") || r.includes("blocked"));
 }
 
 /**

@@ -4,8 +4,9 @@ export type SparseVec = Record<string, number>;
 /**
  * yes = keep, no = toss,
  * known = already caught (know it, like it), known_no = already threw back (know it, don't like it)
+ * skip = not for this prompt (fine song, wrong station): steers this cast only, never counted as a dislike
  */
-export type Verdict = "yes" | "no" | "known" | "known_no";
+export type Verdict = "yes" | "no" | "known" | "known_no" | "skip";
 
 /** A song as the UI sees it. */
 export interface TrackRef {
@@ -71,6 +72,7 @@ export interface ScoreBreakdown {
   tacky: number;
   gate: number;
   passed: boolean;
+  laneOnly?: boolean; // failed only the genre lane
   reasons: string[];
 }
 

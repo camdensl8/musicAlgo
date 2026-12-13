@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { enrichTrack } from "@/lib/enrich";
-import { advance, dealAnotherRound, newSession, publicView, recordVerdict, removeFromPlaylist } from "@/lib/pipeline";
+import { advance, backsLeft, dealAnotherRound, newSession, publicView, recordVerdict, removeFromPlaylist, undoVerdict } from "@/lib/pipeline";
 import { buildProfile } from "@/lib/profile";
 import { parsePrompt } from "@/lib/prompt";
 import { buildContext, enSimilarity, scorePool, scoreTrack } from "@/lib/score";
@@ -122,6 +122,49 @@ describe("prompt exclusions", () => {
     expect(scoreTrack(mk("White Christmas"), ctx).passed).toBe(false);
     expect(scoreTrack(mk("Marshmallow World", "Christmas with Dino"), ctx).passed).toBe(false);
     expect(scoreTrack(mk("Volare"), ctx).passed).toBe(true);
+  });
+});
+
+describe("back and not-for-this", () => {
+  it("Back undoes a keep, and only 3 backs a day", async () => {
+    const store = new MemoryStore();
+    let s = newSession("back-1", "crooners", [seed]);
+    for (let i = 0; i < 10 && s.stage !== "round"; i++) s = await advance(s, { sources: fakeSources(), store, roundSize: 4 });
+    const [a, b] = s.round;
+    await recordVerdict(s, a, "yes", store);
+    expect((await store.allFeedback()).some((f) => f.songKey === a)).toBe(true);
+    expect(await undoVerdict(s, a, store)).toBe(2);
+    expect(s.verdicts[a]).toBeUndefined();
+    expect((await store.allFeedback()).some((f) => f.songKey === a)).toBe(false);
+    expect((await store.knownKeys()).has(a)).toBe(false);
+    for (let i = 0; i < 2; i++) {
+      await recordVerdict(s, b, "no", store);
+      await undoVerdict(s, b, store);
+    }
+    expect(await backsLeft(store)).toBe(0);
+    await recordVerdict(s, b, "no", store);
+    await expect(undoVerdict(s, b, store)).rejects.toThrow(/No backs left/);
+  });
+  it("Not for this saves nothing outside the cast", async () => {
+    const store = new MemoryStore();
+    let s = newSession("skip-1", "crooners", [seed]);
+    for (let i = 0; i < 10 && s.stage !== "round"; i++) s = await advance(s, { sources: fakeSources(), store, roundSize: 4 });
+    const knownBefore = (await store.knownKeys()).size; // the bait itself counts as known
+    await recordVerdict(s, s.round[0], "skip", store);
+    expect(await store.allFeedback()).toHaveLength(0);
+    expect((await store.knownKeys()).size).toBe(knownBefore);
+    expect(s.verdicts[s.round[0]]).toBe("skip");
+  });
+});
+
+describe("no bites fallback", () => {
+  it("deals something when the bait's genres match nothing in the pool", async () => {
+    const seedF = await feature("Tony Bennett", "The Way You Look Tonight", 1);
+    const odd: TrackFeatures = { ...seedF, genre: { "zydeco": 1 }, style: { "cajun": 1 }, en: [] };
+    const profile = buildProfile([odd], parsePrompt(""));
+    const pool = [await feature("Dean Martin", "Volare", 0.8), await feature("Frank Sinatra", "Summer Wind", 0.7)];
+    const scored = scorePool(pool, buildContext(profile, [...pool, odd]), 4);
+    expect(scored.filter((x) => x.s.passed).length).toBeGreaterThan(0);
   });
 });
 

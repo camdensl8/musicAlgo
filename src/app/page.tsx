@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { CollectionDetail, CollectionsList, SaveToCollection } from "./collections-ui";
 import { Corners, HomeScreen, cardIndex } from "./home-ui";
 
-type Verdict = "yes" | "no" | "known" | "known_no";
+type Verdict = "yes" | "no" | "known" | "known_no" | "skip";
 interface Card {
   key: string;
   title: string;
@@ -530,6 +530,16 @@ function Hand({
   const [splashes, setSplashes] = useState<{ id: number; x: number; y: number }[]>([]);
   const queue = useRef<Promise<unknown>>(Promise.resolve());
   const engaged = useRef(false);
+  // Answers in this hand, newest last, so Back can take them back (3 backs a day).
+  const history = useRef<{ key: string; verdict: Verdict; strong: boolean; blocked: boolean }[]>([]);
+  const [historyLen, setHistoryLen] = useState(0);
+  const [backs, setBacks] = useState<number | null>(null);
+  useEffect(() => {
+    fetch("/api/session/back", { cache: "no-store" })
+      .then((r) => r.json())
+      .then((d) => typeof d.left === "number" && setBacks(d.left))
+      .catch(() => {});
+  }, []);
 
   const pending = cards.filter((c) => !c.verdict && !exiting[c.key]);
   const active = pending[0];
@@ -543,6 +553,8 @@ function Hand({
         verdict === "yes" ? (strong ? "trophy" : "keep") : verdict === "no" ? (strong ? "tossfar" : "toss") : verdict === "known_no" ? "toss" : "known";
       setExiting((e) => ({ ...e, [card.key]: anim }));
       setDrag(null);
+      history.current.push({ key: card.key, verdict, strong, blocked: alsoBlock });
+      setHistoryLen(history.current.length);
       if (verdict === "no" || verdict === "known_no") {
         setTimeout(() => {
           const id = Date.now();
@@ -572,13 +584,42 @@ function Hand({
     [pending, togglePlay, view.id],
   );
 
+  const canBack = historyLen > 0 && (backs ?? 0) > 0 && Object.keys(exiting).length === 0;
+  const backTitle = (backs ?? 0) > 0 ? `Take back your last answer (${backs ?? 0} left today)` : "No backs left today";
+  /** Take back the last answer in this hand: the card comes back to the top. */
+  const back = useCallback(() => {
+    if (!canBack) return;
+    const last = history.current.pop();
+    if (!last) return;
+    setHistoryLen(history.current.length);
+    setBacks((b) => (b === null ? b : Math.max(0, b - 1)));
+    setCards((cs) => cs.map((c) => (c.key === last.key ? { ...c, verdict: null, strong: false } : c)));
+    queue.current = queue.current
+      .then(async () => {
+        const r = await post<{ left: number }>("/api/session/back", { id: view.id, key: last.key, unblock: last.blocked });
+        setBacks(r.left);
+      })
+      .catch(() => {
+        // The server said no (out of backs): put the answer back as it was.
+        history.current.push(last);
+        setHistoryLen(history.current.length);
+        setBacks(0);
+        setCards((cs) => cs.map((c) => (c.key === last.key ? { ...c, verdict: last.verdict, strong: last.strong } : c)));
+      });
+  }, [canBack, view.id]);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.key === "b" || e.key === "B" || e.key === "Backspace") {
+        if ((e.target as HTMLElement)?.tagName !== "INPUT") back();
+        return;
+      }
       if (!active) return;
       if (e.key === "ArrowRight") decide(active, "yes", false, e.shiftKey);
       else if (e.key === "ArrowLeft") decide(active, "no", false, e.shiftKey);
       else if (e.key === "ArrowDown") decide(active, "known");
       else if (e.key === "ArrowUp") decide(active, "known_no");
+      else if (e.key === "n" || e.key === "N") decide(active, "skip");
       else if (e.key === " ") {
         e.preventDefault();
         engaged.current = true;
@@ -587,7 +628,7 @@ function Hand({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [active, decide, togglePlay]);
+  }, [active, back, decide, togglePlay]);
 
   const allDone = !active && Object.keys(exiting).length === 0;
   const dx = drag && active && drag.key === active.key ? drag.x - drag.startX : 0;
@@ -684,30 +725,30 @@ function Hand({
 
       {active && (
         <div className="actions">
-          <div className="act-pair">
-            <button className="act small tossfar" onClick={() => decide(active, "no", false, true)} title="Strong no: counts double, artist pushed down next time">
-              Toss far
-            </button>
-            <button className="act toss" onClick={() => decide(active, "no")}>
-              Toss
-            </button>
-          </div>
-          <div className="act-pair">
-            <button className="act known" onClick={() => decide(active, "known_no")} title="You know it and don't like it">
-              Already threw back
-            </button>
-            <button className="act known" onClick={() => decide(active, "known")} title="You know it and like it">
-              Already caught
-            </button>
-          </div>
-          <div className="act-pair">
-            <button className="act small trophy" onClick={() => decide(active, "yes", false, true)} title="Strong yes: counts double, artist boosted next time">
-              Trophy
-            </button>
-            <button className="act keep" onClick={() => decide(active, "yes")}>
-              Keep
-            </button>
-          </div>
+          <button className="act known" onClick={back} disabled={!canBack} title={backTitle}>
+            Back{backs !== null ? ` (${backs})` : ""}
+          </button>
+          <button className="act small tossfar" onClick={() => decide(active, "no", false, true)} title="Strong no: counts double, artist pushed down next time">
+            Toss far
+          </button>
+          <button className="act toss" onClick={() => decide(active, "no")}>
+            Toss
+          </button>
+          <button className="act known" onClick={() => decide(active, "known_no")} title="You know it and don't like it">
+            Already threw back
+          </button>
+          <button className="act known" onClick={() => decide(active, "skip")} title="Good song, wrong station: dropped from this cast only, not counted as a dislike (N)">
+            Not for this
+          </button>
+          <button className="act known" onClick={() => decide(active, "known")} title="You know it and like it">
+            Already caught
+          </button>
+          <button className="act keep" onClick={() => decide(active, "yes")}>
+            Keep
+          </button>
+          <button className="act small trophy" onClick={() => decide(active, "yes", false, true)} title="Strong yes: counts double, artist boosted next time">
+            Trophy
+          </button>
         </div>
       )}
 
@@ -730,6 +771,11 @@ function Hand({
             {cards.length > 0 && (
               <button className="btn btn-ghost" onClick={another}>
                 Another round
+              </button>
+            )}
+            {canBack && (
+              <button className="btn btn-ghost" onClick={back} title={backTitle}>
+                Back ({backs})
               </button>
             )}
             <button className="btn btn-ghost" onClick={onRecast}>

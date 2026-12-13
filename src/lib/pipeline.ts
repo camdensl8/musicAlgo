@@ -436,7 +436,8 @@ function feedbackSoFar(s: SessionState) {
   const kept = pick("yes");
   const tossed = pick("no", "known_no");
   // Songs you already know and like steer the station too, but stay out of the playlist.
-  const profile = applyFeedback(s.profile!, [...kept, ...pick("known")], tossed);
+  // "Not for this" steers this station away from the sound without pushing the artist out.
+  const profile = applyFeedback(s.profile!, [...kept, ...pick("known")], [...tossed, ...pick("skip")]);
   return { kept, tossed, profile };
 }
 
@@ -502,6 +503,9 @@ export async function recordVerdict(s: SessionState, key: string, verdict: Verdi
   s.verdicts[key] = verdict;
   const isStrong = strong && (verdict === "yes" || verdict === "no");
   (s.strong ??= {})[key] = isStrong;
+  // "Not for this": a good song for another day. It only shapes this cast, so nothing is saved
+  // to your overall taste, your known songs, or the collection.
+  if (verdict === "skip") return;
   const features = { genre: t.genre, style: t.style, mood: t.mood };
 
   if (s.collectionId) {
@@ -521,6 +525,45 @@ export async function recordVerdict(s: SessionState, key: string, verdict: Verdi
     });
   }
   if (verdict !== "no") await store.addKnown(key, t.artist, t.title);
+}
+
+/* ---------------- back: take back the last answer (a few per day) ---------------- */
+
+export const BACKS_PER_DAY = 3;
+
+function backKey(now = new Date()) {
+  // The day turns over at midnight Central time.
+  const day = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Chicago" }).format(now);
+  return `backs:${day}`;
+}
+
+export async function backsLeft(store: Store): Promise<number> {
+  const used = (await store.cacheGet<number>(backKey())) ?? 0;
+  return Math.max(0, BACKS_PER_DAY - used);
+}
+
+/** Undo one card's answer and everything it saved. Uses one of the day's backs. */
+export async function undoVerdict(s: SessionState, key: string, store: Store, unblock = false): Promise<number> {
+  const v = s.verdicts[key];
+  const t = s.enriched[key];
+  if (!v || !t || !s.round.includes(key)) throw new Error("Nothing to take back on that card");
+  const left = await backsLeft(store);
+  if (left <= 0) throw new Error("No backs left today");
+  const strong = !!s.strong?.[key];
+  delete s.verdicts[key];
+  if (s.strong) delete s.strong[key];
+  if (v !== "skip") {
+    if (s.collectionId) {
+      if (v === "yes" || v === "known") await store.removeCollectionSong(s.collectionId, key);
+      else await store.removeCollectionToss(s.collectionId, key);
+      if (strong) await store.removeFeedback(s.id, key);
+    } else await store.removeFeedback(s.id, key);
+    if (v !== "no") await store.removeKnown(key);
+  }
+  if (unblock) await store.unblockArtist(normalizeName(t.artist));
+  await store.saveSession(s);
+  await store.cacheSet(backKey(), BACKS_PER_DAY - left + 1, 2 * 86_400);
+  return left - 1;
 }
 
 export function collectionSongFrom(t: TrackFeatures, source: string): CollectionSong {

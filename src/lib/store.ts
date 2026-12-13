@@ -71,6 +71,9 @@ export interface Store {
   allFeedback(): Promise<FeedbackRow[]>;
   knownKeys(): Promise<Set<string>>;
   addKnown(songKey: string, artist: string, title: string): Promise<void>;
+  removeKnown(songKey: string): Promise<void>;
+  removeFeedback(sessionId: string, songKey: string): Promise<void>;
+  removeCollectionToss(id: string, songKey: string): Promise<void>;
   blockedArtists(): Promise<Set<string>>;
   blockArtist(artistKey: string, artist: string): Promise<void>;
   listBlocked(): Promise<{ key: string; artist: string }[]>;
@@ -171,6 +174,9 @@ export class MemoryStore implements Store {
   async addCollectionToss(id: string, toss: CollectionToss) {
     this.colTosses.get(id)?.set(toss.songKey, toss);
   }
+  async removeCollectionToss(id: string, songKey: string) {
+    this.colTosses.get(id)?.delete(songKey);
+  }
 
   async cacheGet<T>(key: string) {
     const hit = this.cache.get(key);
@@ -198,6 +204,12 @@ export class MemoryStore implements Store {
   }
   async addKnown(songKey: string, artist: string, title: string) {
     this.known.set(songKey, { artist, title });
+  }
+  async removeKnown(songKey: string) {
+    this.known.delete(songKey);
+  }
+  async removeFeedback(_sessionId: string, songKey: string) {
+    this.feedback = this.feedback.filter((f) => f.songKey !== songKey);
   }
   async blockedArtists() {
     return new Set(this.blocked.keys());
@@ -310,6 +322,12 @@ export class SupabaseStore implements Store {
   }
   async addKnown(songKey: string, artist: string, title: string) {
     await this.db.from("known_songs").upsert({ song_key: songKey, artist, title });
+  }
+  async removeKnown(songKey: string) {
+    await this.db.from("known_songs").delete().eq("song_key", songKey);
+  }
+  async removeFeedback(sessionId: string, songKey: string) {
+    await this.db.from("feedback").delete().eq("session_id", sessionId).eq("song_key", songKey);
   }
   async blockedArtists() {
     const { data } = await this.db.from("blocklist").select("artist_key");
@@ -454,6 +472,9 @@ export class SupabaseStore implements Store {
     await this.db
       .from("collection_tosses")
       .upsert({ collection_id: id, song_key: toss.songKey, artist: toss.artist, features: toss.features ?? null, strong: toss.strong });
+  }
+  async removeCollectionToss(id: string, songKey: string) {
+    await this.db.from("collection_tosses").delete().eq("collection_id", id).eq("song_key", songKey);
   }
   async enArtistsInGenres(genres: string[], limit: number) {
     if (genres.length === 0) return [];
