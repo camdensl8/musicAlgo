@@ -1,0 +1,374 @@
+/**
+ * The station pipeline as a resumable state machine. Each call to advance() works until its
+ * time budget runs out, saves its place, and returns. The browser keeps calling until done,
+ * so no single serverless request has to run for minutes.
+ *
+ *   resolve -> candidates -> prefilter -> enrich -> round (keep/toss) -> final -> done
+ */
+import { config } from "./config";
+import { enrichTrack } from "./enrich";
+import { applyFeedback, buildProfile } from "./profile";
+import { parsePrompt } from "./prompt";
+import { buildContext, pickDiverse, scorePool, type Taste } from "./score";
+import type { Sources } from "./sources";
+import type { Store } from "./store";
+import { classifyTag, normalizeName, songKey } from "./tags";
+import type { CandidateStub, SessionState, Task, TrackFeatures, TrackRef } from "./types";
+import { addTo, cosine, mean, merge, unit } from "./vectors";
+
+export interface Deps {
+  sources: Sources;
+  store: Store;
+  now?: () => number;
+  budgetMs?: number;
+  roundSize?: number;
+  playlistSize?: number;
+  enrichLimit?: number;
+}
+
+const CREDIT_LIMIT = 20; // Discogs credit lookups per session (they are the slowest call)
+const MAX_STUBS = 400;
+const MAX_PREFILTER_ARTISTS = 120;
+const FINAL_WAIT_MS = 60_000;
+
+export function newSession(id: string, prompt: string, seeds: TrackRef[]): SessionState {
+  return {
+    id,
+    prompt,
+    seeds: seeds.map((s) => ({ ...s, key: songKey(s.artist, s.title) })),
+    stage: "resolve",
+    message: "Rigging the line",
+    seedFeatures: [],
+    tasks: [],
+    stubs: [],
+    artistTags: {},
+    queue: [],
+    enriched: {},
+    failed: [],
+    round: [],
+    verdicts: {},
+    playlist: [],
+    why: {},
+    finalRequested: false,
+    createdAt: Date.now(),
+  };
+}
+
+export async function advance(state: SessionState, deps: Deps): Promise<SessionState> {
+  const now = deps.now ?? Date.now;
+  const start = now();
+  const budget = deps.budgetMs ?? config.workBudgetMs;
+  const timeLeft = () => budget - (now() - start);
+  const s = state;
+
+  try {
+    if (s.stage === "resolve") await stageResolve(s, deps, timeLeft);
+    if (s.stage === "candidates") await stageCandidates(s, deps, timeLeft);
+    if (s.stage === "prefilter") await stagePrefilter(s, deps, timeLeft);
+    if (s.stage === "enrich" || s.stage === "round" || s.stage === "final") await stageEnrich(s, deps, timeLeft);
+    if (s.stage === "final") await stageFinal(s, deps, now);
+  } catch (e) {
+    s.stage = "error";
+    s.error = e instanceof Error ? e.message : String(e);
+    s.message = "The line snapped";
+  }
+  await deps.store.saveSession(s);
+  return s;
+}
+
+/* ---------------- resolve: enrich the seed songs and build the profile ---------------- */
+
+async function stageResolve(s: SessionState, deps: Deps, timeLeft: () => number) {
+  const enLoaded = await deps.store.enLoaded();
+  for (const seed of s.seeds) {
+    if (s.seedFeatures.some((f) => f.key === seed.key)) continue;
+    if (timeLeft() < 4000 && s.seedFeatures.length > 0) return;
+    const f = await enrichTrack(deps.sources, deps.store, { artist: seed.artist, title: seed.title, coSim: 1, via: ["seed"] }, seed, {
+      credits: true,
+      enLoaded,
+    });
+    s.seedFeatures.push(f ?? { ...emptyFeatures(seed), key: seed.key });
+    await deps.store.addKnown(seed.key, seed.artist, seed.title);
+  }
+  const prompt = parsePrompt(s.prompt);
+  s.profile = buildProfile(s.seedFeatures, prompt);
+
+  // Candidate-generation tasks
+  const tasks: Task[] = [];
+  for (const seed of s.seeds) {
+    tasks.push({ kind: "simTracks", artist: seed.artist, title: seed.title });
+    tasks.push({ kind: "simArtists", artist: seed.artist });
+    if (seed.artistDeezerId) tasks.push({ kind: "dzRelated", id: seed.artistDeezerId });
+  }
+  // Top station styles (and prompt words) as Last.fm tags. Page 2+ skips the most-played radio staples.
+  const styleTags = Object.entries(s.profile.style).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([t]) => t);
+  for (const tag of [...new Set([...styleTags, ...prompt.terms.slice(0, 2)])]) {
+    tasks.push({ kind: "tagTop", tag, page: 2 });
+  }
+  if (s.profile.en.length) tasks.push({ kind: "enGenres" });
+  s.tasks = tasks;
+  s.stage = "candidates";
+  s.message = "Casting out";
+}
+
+/* ---------------- candidates: gather a wide pool ---------------- */
+
+async function stageCandidates(s: SessionState, deps: Deps, timeLeft: () => number) {
+  const src = deps.sources;
+  const known = await deps.store.knownKeys();
+  const blocked = await deps.store.blockedArtists();
+  const seedKeys = new Set(s.seeds.map((x) => x.key));
+  const byKey = new Map(s.stubs.map((x) => [x.key, x]));
+
+  const add = (artist: string, title: string, coSim: number, via: string) => {
+    if (!artist || !title) return;
+    const key = songKey(artist, title);
+    if (seedKeys.has(key) || known.has(key) || blocked.has(normalizeName(artist))) return;
+    const ex = byKey.get(key);
+    if (ex) {
+      ex.coSim = Math.max(ex.coSim, coSim);
+      if (!ex.via.includes(via)) ex.via.push(via);
+      return;
+    }
+    if (byKey.size >= MAX_STUBS) return;
+    const stub: CandidateStub = { key, artist, title, coSim, via: [via] };
+    byKey.set(key, stub);
+    s.stubs.push(stub);
+  };
+
+  const run = async (task: Task) => {
+    switch (task.kind) {
+      case "simTracks":
+        for (const t of await src.similarTracks(task.artist, task.title, 60).catch(() => [])) add(t.artist, t.title, t.match, "similar song");
+        break;
+      case "simArtists":
+        for (const a of (await src.similarArtists(task.artist, 12).catch(() => [])).slice(0, 10))
+          s.tasks.push({ kind: "artistTop", artist: a.name, coSim: 0.8 * a.match, via: "similar artist" });
+        break;
+      case "artistTop": {
+        // Skip each artist's #1 song (usually the radio hit) and take the next ones.
+        const tops = await src.artistTopTracks(task.artist, 8).catch(() => []);
+        for (const t of tops.slice(1, 6)) add(task.artist, t.title, task.coSim, task.via);
+        break;
+      }
+      case "tagTop":
+        for (const t of await src.tagTopTracks(task.tag, task.page, 50).catch(() => [])) add(t.artist, t.title, 0.3, `tag: ${task.tag}`);
+        break;
+      case "dzRelated":
+        for (const a of (await src.deezerRelatedArtists(task.id, 10).catch(() => [])).slice(0, 6))
+          s.tasks.push({ kind: "dzTop", id: a.id, name: a.name });
+        break;
+      case "dzTop":
+        for (const t of (await src.deezerArtistTop(task.id, 6).catch(() => [])).slice(1)) add(t.artist, t.title, 0.5, "related artist");
+        break;
+      case "enGenres": {
+        const artists = await deps.store.enArtistsInGenres(s.profile?.en ?? [], 25);
+        for (const a of artists) s.tasks.push({ kind: "artistTop", artist: a, coSim: 0.4, via: "every noise genre" });
+        break;
+      }
+    }
+  };
+
+  // A few workers in parallel; each service keeps its own pace.
+  const worker = async () => {
+    while (s.tasks.length && timeLeft() > 2500) {
+      const task = s.tasks.shift()!;
+      await run(task);
+    }
+  };
+  await Promise.all([worker(), worker(), worker()]);
+
+  if (s.tasks.length === 0) {
+    s.stage = "prefilter";
+    s.message = `Casting out: ${s.stubs.length} songs in the water`;
+  }
+}
+
+/* ---------------- prefilter: cheap artist-level check to pick who gets full enrichment ---------------- */
+
+async function stagePrefilter(s: SessionState, deps: Deps, timeLeft: () => number) {
+  const p = s.profile!;
+  const artists = [...new Map(s.stubs.map((x) => [normalizeName(x.artist), x.artist])).entries()]
+    .sort((a, b) => bestCo(s, b[0]) - bestCo(s, a[0]))
+    .slice(0, MAX_PREFILTER_ARTISTS);
+
+  const todo = artists.filter(([k]) => !(k in s.artistTags));
+  const worker = async () => {
+    while (todo.length && timeLeft() > 2000) {
+      const [k, name] = todo.shift()!;
+      s.artistTags[k] = await deps.sources.artistTags(name).catch(() => []);
+    }
+  };
+  await Promise.all([worker(), worker()]);
+  if (todo.length) {
+    s.message = `Sorting the tackle: ${Object.keys(s.artistTags).length} of ${artists.length} artists checked`;
+    return;
+  }
+
+  const pv = unit(merge(merge({}, p.genre), p.style));
+  const excluded = new Set(p.excludeArtists);
+  for (const stub of s.stubs) {
+    const k = normalizeName(stub.artist);
+    const tags = s.artistTags[k];
+    let fit = 0.5; // unknown artists are neither rewarded nor punished
+    if (tags && tags.length) {
+      const v: Record<string, number> = {};
+      const max = Math.max(...tags.map((t) => t.count), 1);
+      for (const t of tags) {
+        const c = classifyTag(t.name, stub.artist);
+        if (c && c.layer !== "mood") addTo(v, c.tag, t.count / max);
+      }
+      fit = cosine(unit(v), pv);
+    }
+    stub.pre = excluded.has(k) ? -1 : 0.6 * fit + 0.4 * stub.coSim;
+  }
+  // Rank, then cap per artist so one artist cannot eat the enrichment budget.
+  const perArtist: Record<string, number> = {};
+  const limit = deps.enrichLimit ?? config.enrichLimit;
+  s.queue = [...s.stubs]
+    .filter((x) => (x.pre ?? 0) > 0.15)
+    .sort((a, b) => (b.pre ?? 0) - (a.pre ?? 0))
+    .filter((x) => {
+      const a = normalizeName(x.artist);
+      perArtist[a] = (perArtist[a] ?? 0) + 1;
+      return perArtist[a] <= 3;
+    })
+    .slice(0, limit)
+    .map((x) => x.key);
+  s.stage = "enrich";
+  s.message = "Waiting for a bite";
+}
+
+function bestCo(s: SessionState, artistKey: string): number {
+  let best = 0;
+  for (const x of s.stubs) if (normalizeName(x.artist) === artistKey) best = Math.max(best, x.coSim);
+  return best;
+}
+
+/* ---------------- enrich: full features for the shortlisted songs ---------------- */
+
+async function stageEnrich(s: SessionState, deps: Deps, timeLeft: () => number) {
+  const enLoaded = await deps.store.enLoaded();
+  const stubs = new Map(s.stubs.map((x) => [x.key, x]));
+  const roundSize = deps.roundSize ?? config.roundSize;
+
+  const worker = async () => {
+    while (s.queue.length && timeLeft() > 6000) {
+      const key = s.queue.shift()!;
+      const stub = stubs.get(key);
+      if (!stub) continue;
+      const doneCount = Object.keys(s.enriched).length;
+      const f = await enrichTrack(deps.sources, deps.store, stub, undefined, { credits: doneCount < CREDIT_LIMIT, enLoaded }).catch(() => null);
+      if (f) s.enriched[key] = f;
+      else s.failed.push(key);
+    }
+  };
+  await Promise.all([worker(), worker(), worker(), worker()]);
+
+  const count = Object.keys(s.enriched).length;
+  if (s.stage === "enrich") {
+    s.message = `Waiting for a bite: ${count} songs inspected`;
+    const ready = count >= Math.max(roundSize * 3, 24) || s.queue.length === 0;
+    if (ready) await buildRound(s, deps);
+  }
+}
+
+async function loadTaste(store: Store): Promise<Taste | undefined> {
+  const rows = await store.allFeedback();
+  const vec = (r: (typeof rows)[number]) => merge(merge({}, r.features?.genre ?? {}), r.features?.style ?? {});
+  const pos = rows.filter((r) => r.verdict === "yes" && r.features).map(vec);
+  const neg = rows.filter((r) => r.verdict === "no" && r.features).map(vec);
+  if (pos.length + neg.length === 0) return undefined;
+  return { pos: mean(pos), neg: mean(neg), count: pos.length + neg.length };
+}
+
+async function context(s: SessionState, deps: Deps, profile = s.profile!) {
+  const pool = Object.values(s.enriched);
+  const enInfo = await deps.store.enGenreInfo([...new Set([...profile.en, ...pool.flatMap((t) => t.en)])]);
+  return { pool, ctx: buildContext(profile, [...pool, ...s.seedFeatures], enInfo, await loadTaste(deps.store)) };
+}
+
+async function buildRound(s: SessionState, deps: Deps) {
+  const roundSize = deps.roundSize ?? config.roundSize;
+  const { pool, ctx } = await context(s, deps);
+  const scored = scorePool(pool, ctx, roundSize * 2);
+  for (const x of scored) s.why[x.t.key] = x.s.reasons.filter((r) => !r.startsWith("outside")).slice(0, 2);
+  s.round = pickDiverse(scored, roundSize, { requirePreview: true }).map((x) => x.t.key);
+  if (s.round.length < roundSize) {
+    // Not enough songs with previews: fill with the best remaining.
+    const extra = pickDiverse(scored, roundSize - s.round.length, { exclude: new Set(s.round) });
+    s.round.push(...extra.map((x) => x.t.key));
+  }
+  s.stage = "round";
+  s.message = s.round.length ? "Fish on. Keep or toss." : "No bites this time. Try different seeds.";
+}
+
+/* ---------------- final: apply keep/toss, score everything, build the playlist ---------------- */
+
+async function stageFinal(s: SessionState, deps: Deps, now: () => number) {
+  s.finalStartedAt ??= now();
+  if (s.queue.length && now() - s.finalStartedAt < FINAL_WAIT_MS) {
+    s.message = `Reeling in: ${s.queue.length} songs still on the line`;
+    return;
+  }
+  const kept = s.round.filter((k) => s.verdicts[k] === "yes").map((k) => s.enriched[k]).filter(Boolean);
+  const tossed = s.round.filter((k) => s.verdicts[k] === "no").map((k) => s.enriched[k]).filter(Boolean);
+  const profile = applyFeedback(s.profile!, kept, tossed);
+
+  const { pool, ctx } = await context(s, deps, profile);
+  const tossedArtists = new Set(tossed.map((t) => normalizeName(t.artist)));
+  const exclude = new Set([...s.round.filter((k) => s.verdicts[k] !== "yes"), ...(await deps.store.knownKeys())]);
+  for (const t of pool) if (tossedArtists.has(normalizeName(t.artist))) exclude.add(t.key);
+  kept.forEach((t) => exclude.add(t.key));
+
+  const size = deps.playlistSize ?? config.playlistSize;
+  const scored = scorePool(pool, ctx, size);
+  const fill = pickDiverse(scored, Math.max(0, size - kept.length), { exclude });
+  for (const x of fill) s.why[x.t.key] = x.s.reasons.slice(0, 2);
+  s.playlist = [...kept.map((t) => t.key), ...fill.map((x) => x.t.key)];
+  s.profile = profile;
+  s.stage = "done";
+  s.message = `Your catch: ${s.playlist.length} songs`;
+}
+
+/* ---------------- feedback from the keep/toss round ---------------- */
+
+export async function recordVerdict(s: SessionState, key: string, verdict: "yes" | "no" | "known", store: Store) {
+  const t = s.enriched[key];
+  if (!t || !s.round.includes(key)) throw new Error("That card is not in this round");
+  s.verdicts[key] = verdict;
+  await store.addFeedback(s.id, {
+    songKey: key,
+    artist: t.artist,
+    title: t.title,
+    verdict,
+    features: { genre: t.genre, style: t.style, mood: t.mood },
+  });
+  if (verdict !== "no") await store.addKnown(key, t.artist, t.title);
+}
+
+export function emptyFeatures(ref: TrackRef): TrackFeatures {
+  return { ...ref, genre: {}, style: {}, mood: {}, artistStyle: {}, en: [], enInferred: false, credits: [], coSim: 1, via: ["seed"] };
+}
+
+/** What the browser gets back (no internal vectors). */
+export function publicView(s: SessionState) {
+  const card = (key: string) => {
+    const t = s.enriched[key];
+    if (!t) return null;
+    return { key, title: t.title, artist: t.artist, album: t.album, year: t.year, preview: t.preview, cover: t.cover, verdict: s.verdicts[key] ?? null, why: s.why?.[key] ?? [] };
+  };
+  const progress =
+    s.stage === "done" ? 1 : s.stage === "round" ? 0.75 : s.stage === "enrich" ? 0.4 + 0.35 * Math.min(1, Object.keys(s.enriched).length / 24) : s.stage === "prefilter" ? 0.3 : s.stage === "candidates" ? 0.15 : 0.05;
+  return {
+    id: s.id,
+    stage: s.stage,
+    message: s.message,
+    error: s.error,
+    progress,
+    seeds: s.seeds,
+    round: s.stage === "round" || s.stage === "final" || s.stage === "done" ? s.round.map(card).filter(Boolean) : [],
+    playlist: s.stage === "done" ? s.playlist.map(card).filter(Boolean) : [],
+    finalRequested: s.finalRequested,
+  };
+}

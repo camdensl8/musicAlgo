@@ -1,0 +1,697 @@
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+
+type Verdict = "yes" | "no" | "known";
+interface Card {
+  key: string;
+  title: string;
+  artist: string;
+  album?: string;
+  year?: number;
+  preview?: string | null;
+  cover?: string | null;
+  verdict: Verdict | null;
+  why: string[];
+}
+interface Seed {
+  key: string;
+  title: string;
+  artist: string;
+  deezerId?: number;
+  artistDeezerId?: number;
+  album?: string;
+  preview?: string | null;
+  cover?: string | null;
+}
+interface View {
+  id: string;
+  stage: string;
+  message: string;
+  error?: string;
+  progress: number;
+  seeds: Seed[];
+  round: Card[];
+  playlist: Card[];
+}
+type Phase = "rig" | "casting" | "hand" | "reeling" | "catch";
+
+const SESSION_KEY = "musicAlgo.session";
+const store = {
+  get: () => {
+    try {
+      return localStorage.getItem(SESSION_KEY);
+    } catch {
+      return null;
+    }
+  },
+  set: (v: string | null) => {
+    try {
+      if (v) localStorage.setItem(SESSION_KEY, v);
+      else localStorage.removeItem(SESSION_KEY);
+    } catch {}
+  },
+};
+
+async function post<T>(url: string, body: unknown): Promise<T> {
+  const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401) {
+    window.location.href = "/login";
+    throw new Error("Locked");
+  }
+  if (!res.ok) throw new Error(data.error ?? `Request failed (${res.status})`);
+  return data as T;
+}
+
+function phaseFor(stage: string): Phase {
+  if (stage === "round") return "hand";
+  if (stage === "final") return "reeling";
+  if (stage === "done") return "catch";
+  return "casting";
+}
+
+export default function Home() {
+  const [phase, setPhase] = useState<Phase>("rig");
+  const [view, setView] = useState<View | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const alive = useRef(true);
+  const audio = useRef<HTMLAudioElement | null>(null);
+  const [playing, setPlaying] = useState<string | null>(null);
+
+  useEffect(() => {
+    alive.current = true;
+    audio.current = new Audio();
+    audio.current.addEventListener("ended", () => setPlaying(null));
+    return () => {
+      alive.current = false;
+      audio.current?.pause();
+    };
+  }, []);
+
+  const togglePlay = useCallback((key: string, url?: string | null) => {
+    const a = audio.current;
+    if (!a || !url) return;
+    if (playing === key) {
+      a.pause();
+      setPlaying(null);
+      return;
+    }
+    a.src = url;
+    a.play().then(() => setPlaying(key)).catch(() => setPlaying(null));
+  }, [playing]);
+
+  const stopAudio = useCallback(() => {
+    audio.current?.pause();
+    setPlaying(null);
+  }, []);
+
+  /** Keep calling the server until the pipeline reaches a stage that needs you. */
+  const pump = useCallback(async (id: string) => {
+    for (;;) {
+      if (!alive.current) return;
+      const v = await post<View>("/api/session/advance", { id });
+      if (!alive.current) return;
+      setView(v);
+      if (v.stage === "error") throw new Error(v.error ?? "Something went wrong");
+      if (v.stage === "round" || v.stage === "done") {
+        setPhase(phaseFor(v.stage));
+        return;
+      }
+    }
+  }, []);
+
+  // Resume a session after a refresh.
+  useEffect(() => {
+    const id = store.get();
+    if (!id) return;
+    setPhase("casting");
+    pump(id).catch((e) => {
+      store.set(null);
+      setPhase("rig");
+      setError(e instanceof Error && e.message !== "Session not found" ? e.message : null);
+    });
+  }, [pump]);
+
+  const cast = async (prompt: string, seeds: Seed[]) => {
+    setError(null);
+    try {
+      const v = await post<View>("/api/session/create", { prompt, seeds });
+      store.set(v.id);
+      setView(v);
+      setPhase("casting");
+      await pump(v.id);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+      setPhase("rig");
+    }
+  };
+
+  const reelIn = async () => {
+    if (!view) return;
+    stopAudio();
+    setPhase("reeling");
+    try {
+      await post("/api/session/finish", { id: view.id });
+      await pump(view.id);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const startOver = () => {
+    stopAudio();
+    store.set(null);
+    setView(null);
+    setError(null);
+    setPhase("rig");
+  };
+
+  return (
+    <main className="app">
+      <div className="wordmark">musicAlgo</div>
+      {phase === "rig" && <Rig onCast={cast} error={error} />}
+      {(phase === "casting" || phase === "reeling") && (
+        <Bobber message={view?.message ?? "Rigging the line"} progress={view?.progress ?? 0.05} error={error} onReset={startOver} />
+      )}
+      {phase === "hand" && view && (
+        <Hand view={view} playing={playing} togglePlay={togglePlay} onReelIn={reelIn} onReset={startOver} />
+      )}
+      {phase === "catch" && view && <Catch view={view} playing={playing} togglePlay={togglePlay} onReset={startOver} />}
+    </main>
+  );
+}
+
+/* ------------------------------------------------------------------ setup */
+
+function Rig({ onCast, error }: { onCast: (prompt: string, seeds: Seed[]) => void; error: string | null }) {
+  const [prompt, setPrompt] = useState("");
+  const [q, setQ] = useState("");
+  const [results, setResults] = useState<Seed[]>([]);
+  const [seeds, setSeeds] = useState<Seed[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [searchErr, setSearchErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (q.trim().length < 2) {
+      setResults([]);
+      return;
+    }
+    const t = setTimeout(async () => {
+      try {
+        const res = await fetch(`/api/search?q=${encodeURIComponent(q)}`);
+        if (res.status === 401) {
+          window.location.href = "/login";
+          return;
+        }
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error ?? "Search failed");
+        setResults(data.results ?? []);
+        setSearchErr(null);
+      } catch (e) {
+        setSearchErr(e instanceof Error ? e.message : "Search failed");
+      }
+    }, 280);
+    return () => clearTimeout(t);
+  }, [q]);
+
+  const add = (s: Seed) => {
+    if (seeds.length >= 5 || seeds.some((x) => x.key === s.key)) return;
+    setSeeds([...seeds, s]);
+    setQ("");
+    setResults([]);
+  };
+
+  return (
+    <section className="panel paper">
+      <h1>What are you fishing for?</h1>
+      <p className="sub">Describe the water, bait the hook with a few songs you love, and cast.</p>
+
+      <label className="field" htmlFor="prompt">
+        The water <span>(optional)</span>
+      </label>
+      <textarea
+        id="prompt"
+        className="input"
+        placeholder="late night 50s crooners, deep cuts, no ballads"
+        value={prompt}
+        onChange={(e) => setPrompt(e.target.value)}
+        maxLength={500}
+      />
+
+      <label className="field" htmlFor="bait">
+        Bait <span>(1 to 5 songs)</span>
+      </label>
+      <input
+        id="bait"
+        className="input"
+        placeholder={seeds.length >= 5 ? "Five is plenty" : "Search a song or artist"}
+        value={q}
+        disabled={seeds.length >= 5}
+        onChange={(e) => setQ(e.target.value)}
+        autoComplete="off"
+      />
+      {searchErr && <p className="error-text">{searchErr}</p>}
+      {results.length > 0 && (
+        <ul className="results" role="listbox">
+          {results.map((r) => (
+            <li key={`${r.deezerId}-${r.key}`} className="result" role="option" aria-selected={false} tabIndex={0} onClick={() => add(r)} onKeyDown={(e) => e.key === "Enter" && add(r)}>
+              {r.cover ? <img src={r.cover} alt="" /> : <div className="thumb" />}
+              <div className="meta">
+                <div className="title-line">{r.title}</div>
+                <div className="artist-line">{r.artist}</div>
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+      {seeds.length > 0 && (
+        <div className="bait">
+          {seeds.map((s) => (
+            <span key={s.key} className="bait-chip">
+              {s.cover && <img src={s.cover} alt="" />}
+              <span>
+                {s.title} · {s.artist}
+              </span>
+              <button aria-label={`Remove ${s.title}`} onClick={() => setSeeds(seeds.filter((x) => x.key !== s.key))}>
+                ×
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
+
+      {error && <p className="error-text">{error}</p>}
+      <div className="btn-row">
+        <button
+          className="btn btn-primary"
+          disabled={seeds.length === 0 || busy}
+          onClick={async () => {
+            setBusy(true);
+            await onCast(prompt, seeds);
+            setBusy(false);
+          }}
+        >
+          Cast
+        </button>
+      </div>
+    </section>
+  );
+}
+
+/* ------------------------------------------------------------------ waiting */
+
+function Bobber({ message, progress, error, onReset }: { message: string; progress: number; error: string | null; onReset: () => void }) {
+  return (
+    <section className="casting">
+      <div className="status-pill paper" role="status" aria-live="polite">
+        {error ? "The line snapped" : message}
+        {!error && (
+          <div className="progress">
+            <div style={{ width: `${Math.round(progress * 100)}%` }} />
+          </div>
+        )}
+        {error && (
+          <>
+            <p className="error-text" style={{ fontFamily: "var(--body)", fontSize: 14 }}>
+              {error}
+            </p>
+            <button className="btn btn-ghost" onClick={onReset}>
+              Start over
+            </button>
+          </>
+        )}
+      </div>
+      <div className="bobber-wrap">
+        <div className="line" />
+        <div className="ripple" />
+        <div className="ripple r2" />
+        <svg className="bobber" viewBox="0 0 34 46" aria-hidden="true">
+          <rect x="15.5" y="0" width="3" height="10" rx="1.5" fill="#f5efe0" />
+          <path d="M17 8 C 30 8 31 22 17 22 C 3 22 4 8 17 8 Z" fill="#c8402b" />
+          <path d="M17 22 C 31 22 30 38 17 40 C 4 38 3 22 17 22 Z" fill="#f8f4ea" />
+          <ellipse cx="12" cy="13" rx="3" ry="2" fill="#fff" opacity="0.5" />
+        </svg>
+      </div>
+    </section>
+  );
+}
+
+/* ------------------------------------------------------------------ the hand of cards */
+
+function Hand({
+  view,
+  playing,
+  togglePlay,
+  onReelIn,
+  onReset,
+}: {
+  view: View;
+  playing: string | null;
+  togglePlay: (key: string, url?: string | null) => void;
+  onReelIn: () => void;
+  onReset: () => void;
+}) {
+  const [cards, setCards] = useState<Card[]>(view.round);
+  const [exiting, setExiting] = useState<Record<string, Verdict>>({});
+  const [drag, setDrag] = useState<{ key: string; x: number; startX: number } | null>(null);
+  const [bump, setBump] = useState(false);
+  const [splashes, setSplashes] = useState<{ id: number; x: number; y: number }[]>([]);
+  const queue = useRef<Promise<unknown>>(Promise.resolve());
+  const engaged = useRef(false);
+
+  const pending = cards.filter((c) => !c.verdict && !exiting[c.key]);
+  const active = pending[0];
+  const idle = pending.slice(1, 7);
+  const kept = cards.filter((c) => c.verdict === "yes").length;
+
+  const decide = useCallback(
+    (card: Card, verdict: Verdict, alsoBlock = false) => {
+      setExiting((e) => ({ ...e, [card.key]: verdict }));
+      setDrag(null);
+      if (verdict === "no") {
+        setTimeout(() => {
+          const id = Date.now();
+          setSplashes((s) => [...s, { id, x: window.innerWidth * (0.22 + Math.random() * 0.2), y: window.innerHeight * (0.6 + Math.random() * 0.08) }]);
+          setTimeout(() => setSplashes((s) => s.filter((x) => x.id !== id)), 950);
+        }, 420);
+      }
+      if (verdict === "yes") setTimeout(() => (setBump(true), setTimeout(() => setBump(false), 420)), 380);
+      setTimeout(() => {
+        setCards((cs) => cs.map((c) => (c.key === card.key ? { ...c, verdict } : c)));
+        setExiting((e) => {
+          const { [card.key]: _, ...rest } = e;
+          return rest;
+        });
+      }, 470);
+      // Answers go to the server one at a time so none overwrite each other.
+      queue.current = queue.current
+        .then(async () => {
+          if (alsoBlock) await post("/api/blocklist", { artist: card.artist });
+          await post("/api/session/verdict", { id: view.id, key: card.key, verdict });
+        })
+        .catch(() => {});
+      // Keep the music going if you were listening.
+      const next = pending.find((c) => c.key !== card.key);
+      if (engaged.current && next?.preview) togglePlay(next.key, next.preview);
+    },
+    [pending, togglePlay, view.id],
+  );
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!active) return;
+      if (e.key === "ArrowRight") decide(active, "yes");
+      else if (e.key === "ArrowLeft") decide(active, "no");
+      else if (e.key === "ArrowDown") decide(active, "known");
+      else if (e.key === " ") {
+        e.preventDefault();
+        engaged.current = true;
+        togglePlay(active.key, active.preview);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [active, decide, togglePlay]);
+
+  const allDone = !active && Object.keys(exiting).length === 0;
+  const dx = drag && active && drag.key === active.key ? drag.x - drag.startX : 0;
+  const THRESH = 110;
+
+  const finish = async () => {
+    await queue.current;
+    onReelIn();
+  };
+
+  return (
+    <section className="table">
+      {!allDone && (
+        <div className="table-top paper">
+          Keep or toss
+          <small>
+            {pending.length} {pending.length === 1 ? "card" : "cards"} left · drag right to keep, left to toss
+          </small>
+        </div>
+      )}
+
+      <div className="hand">
+        {idle
+          .slice()
+          .reverse()
+          .map((c) => {
+            const i = idle.indexOf(c);
+            const n = idle.length;
+            const mid = (n - 1) / 2;
+            const off = i - mid;
+            return (
+              <article
+                key={c.key}
+                className="card paper idle"
+                style={{ transform: `translateX(${off * 46}px) rotate(${off * 6}deg)`, zIndex: 10 + i }}
+                aria-hidden="true"
+              >
+                <CardFace card={c} playing={false} onPlay={() => {}} />
+              </article>
+            );
+          })}
+        {[...cards.filter((c) => exiting[c.key]), ...(active ? [active] : [])].map((c) => {
+          const ex = exiting[c.key];
+          const isActive = !ex;
+          const style = isActive ? { transform: `translateX(${dx}px) rotate(${dx / 18}deg)` } : undefined;
+          return (
+            <article
+              key={c.key}
+              className={`card paper active ${drag && isActive ? "dragging" : ""} ${ex ? `exit-${ex === "yes" ? "keep" : ex === "no" ? "toss" : "known"}` : ""}`}
+              style={style}
+              onPointerDown={(e) => {
+                if (!isActive || (e.target as HTMLElement).closest("button")) return;
+                (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+                setDrag({ key: c.key, x: e.clientX, startX: e.clientX });
+              }}
+              onPointerMove={(e) => drag && isActive && setDrag({ ...drag, x: e.clientX })}
+              onPointerUp={() => {
+                if (!drag || !isActive) return;
+                if (dx > THRESH) decide(c, "yes");
+                else if (dx < -THRESH) decide(c, "no");
+                else setDrag(null);
+              }}
+              onPointerCancel={() => setDrag(null)}
+              aria-label={`${c.title} by ${c.artist}`}
+            >
+              <span className="stamp keep" style={{ opacity: Math.max(0, Math.min(1, dx / THRESH)) }}>
+                KEEP
+              </span>
+              <span className="stamp toss" style={{ opacity: Math.max(0, Math.min(1, -dx / THRESH)) }}>
+                TOSS
+              </span>
+              <CardFace
+                card={c}
+                playing={playing === c.key}
+                onPlay={() => {
+                  engaged.current = true;
+                  togglePlay(c.key, c.preview);
+                }}
+                onBlock={isActive ? () => decide(c, "no", true) : undefined}
+              />
+            </article>
+          );
+        })}
+      </div>
+
+      {active && (
+        <div className="actions">
+          <button className="act toss" onClick={() => decide(active, "no")}>
+            Toss
+          </button>
+          <button className="act known" onClick={() => decide(active, "known")}>
+            Already caught
+          </button>
+          <button className="act keep" onClick={() => decide(active, "yes")}>
+            Keep
+          </button>
+        </div>
+      )}
+
+      {allDone && (
+        <div className="reel-in paper">
+          <h2>{cards.length === 0 ? "No bites this time" : kept ? `${kept} in the creel` : "Nothing kept this round"}</h2>
+          <p className="sub">
+            {cards.length === 0
+              ? "Nothing in these waters matched. Try different bait or a looser description."
+              : kept
+                ? "Reel in a full playlist built around what you kept."
+                : "Reel in anyway, or recast with different bait."}
+          </p>
+          <div className="btn-row" style={{ justifyContent: "center" }}>
+            {cards.length > 0 && (
+              <button className="btn btn-primary" onClick={finish}>
+                Reel it in
+              </button>
+            )}
+            <button className="btn btn-ghost" onClick={onReset}>
+              Recast
+            </button>
+          </div>
+        </div>
+      )}
+      {!allDone && pending.length > 0 && (
+        <div className="more-menu">
+          <button className="btn btn-ghost" style={{ padding: "8px 14px", fontSize: 14 }} onClick={finish}>
+            Reel in now
+          </button>
+        </div>
+      )}
+
+      {splashes.map((s) => (
+        <span key={s.id} className="splash" style={{ left: s.x, top: s.y }} />
+      ))}
+
+      <div className={`creel ${bump ? "bump" : ""}`} aria-label={`${kept} kept`}>
+        <Creel />
+        <span className="count">{kept}</span>
+      </div>
+    </section>
+  );
+}
+
+function CardFace({ card, playing, onPlay, onBlock }: { card: Card; playing: boolean; onPlay: () => void; onBlock?: () => void }) {
+  return (
+    <>
+      <div className="art">
+        {card.cover ? <img src={card.cover.replace("250x250", "500x500")} alt="" draggable={false} /> : null}
+        {card.preview && (
+          <button className="play" onClick={onPlay} aria-label={playing ? "Pause preview" : "Play preview"}>
+            {playing ? <PauseIcon /> : <PlayIcon />}
+          </button>
+        )}
+      </div>
+      <h2>{card.title}</h2>
+      <p className="who">
+        {card.artist}
+        {card.year ? ` · ${card.year}` : ""}
+      </p>
+      {card.why.length > 0 && <p className="why">{card.why.join(" · ")}</p>}
+      {onBlock && (
+        <p style={{ margin: "auto 4px 0", textAlign: "right" }}>
+          <button className="linklike" onClick={onBlock}>
+            Never this artist
+          </button>
+        </p>
+      )}
+    </>
+  );
+}
+
+/* ------------------------------------------------------------------ the catch */
+
+function Catch({ view, playing, togglePlay, onReset }: { view: View; playing: string | null; togglePlay: (k: string, u?: string | null) => void; onReset: () => void }) {
+  const [copied, setCopied] = useState(false);
+  const list = view.playlist;
+  const text = list.map((c) => `${c.artist} - ${c.title}`).join("\n");
+
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } catch {
+      setCopied(false);
+    }
+  };
+  const downloadCsv = () => {
+    const esc = (s: string) => `"${s.replace(/"/g, '""')}"`;
+    const csv = ["Title,Artist,Album,Year", ...list.map((c) => [esc(c.title), esc(c.artist), esc(c.album ?? ""), c.year ?? ""].join(","))].join("\n");
+    const url = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "musicAlgo-catch.csv";
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  return (
+    <section className="catch paper">
+      <h1>Your catch</h1>
+      <p className="sub" style={{ marginTop: 6 }}>
+        {list.length} songs{view.seeds.length ? `, baited with ${view.seeds.map((s) => s.title).join(", ")}` : ""}.
+      </p>
+      <ol className="catch-list">
+        {list.map((c, i) => (
+          <li key={c.key} className="catch-item">
+            <span className="num">{i + 1}</span>
+            {c.cover ? <img className="thumb" src={c.cover} alt="" /> : <div className="thumb" />}
+            <div className="meta" style={{ minWidth: 0, flex: 1 }}>
+              <div className="title-line">{c.title}</div>
+              <div className="artist-line">
+                {c.artist}
+                {c.year ? ` · ${c.year}` : ""}
+                {c.why.length ? ` · ${c.why[0]}` : ""}
+              </div>
+            </div>
+            {c.verdict === "yes" && <span className="kept">KEPT</span>}
+            {c.preview && (
+              <button className="mini-play" onClick={() => togglePlay(c.key, c.preview)} aria-label={playing === c.key ? "Pause" : "Play preview"}>
+                {playing === c.key ? <PauseIcon /> : <PlayIcon />}
+              </button>
+            )}
+          </li>
+        ))}
+      </ol>
+      <div className="btn-row">
+        <button className="btn btn-primary" onClick={copy}>
+          {copied ? "Copied" : "Copy for Apple Music"}
+        </button>
+        <a className="btn btn-ghost" href="https://www.tunemymusic.com/transfer/freetext-to-apple-music" target="_blank" rel="noreferrer" style={{ textDecoration: "none" }}>
+          Open Tune My Music
+        </a>
+        <button className="btn btn-ghost" onClick={downloadCsv}>
+          Download CSV
+        </button>
+        <button className="btn btn-ghost" onClick={onReset}>
+          New cast
+        </button>
+      </div>
+      <p className="howto">
+        To get it into Apple Music: copy the list, open Tune My Music, paste it in, sign in to Apple Music, and it builds the playlist (free up to 500 songs).
+      </p>
+      <p className="howto" style={{ fontSize: 12, marginTop: 8 }}>
+        Song data from Last.fm (powered by AudioScrobbler), MusicBrainz, Discogs and Deezer.
+      </p>
+    </section>
+  );
+}
+
+/* ------------------------------------------------------------------ icons */
+
+function PlayIcon() {
+  return (
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M7 4.5v15l12.5-7.5z" fill="currentColor" />
+    </svg>
+  );
+}
+function PauseIcon() {
+  return (
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <rect x="6" y="4.5" width="4" height="15" rx="1" fill="currentColor" />
+      <rect x="14" y="4.5" width="4" height="15" rx="1" fill="currentColor" />
+    </svg>
+  );
+}
+function Creel() {
+  // A woven fishing creel with a leather strap.
+  return (
+    <svg viewBox="0 0 100 90" aria-hidden="true">
+      <path d="M18 30 Q 50 0 82 30" fill="none" stroke="#5a3a22" strokeWidth="5" strokeLinecap="round" />
+      <path d="M12 34 H88 L82 84 Q 50 90 18 84 Z" fill="#c8a165" stroke="#7a5532" strokeWidth="2.5" />
+      {[44, 54, 64, 74].map((y) => (
+        <path key={y} d={`M${14 + (y - 34) * 0.12} ${y} H${86 - (y - 34) * 0.12}`} stroke="#8d6539" strokeWidth="2" opacity="0.7" />
+      ))}
+      {[24, 34, 44, 54, 64, 74].map((x) => (
+        <path key={x} d={`M${x} 35 L${x + (x - 50) * 0.04} 84`} stroke="#9b7444" strokeWidth="1.6" opacity="0.55" />
+      ))}
+      <path d="M10 30 H90 L88 38 H12 Z" fill="#a97f47" stroke="#6e4b2b" strokeWidth="2" />
+      <rect x="45" y="36" width="10" height="12" rx="2" fill="#5a3a22" />
+    </svg>
+  );
+}
