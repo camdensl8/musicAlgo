@@ -64,6 +64,11 @@ create table if not exists en_artist_genres (
 );
 create index if not exists en_artist_genres_genre_idx on en_artist_genres (genre);
 
+-- Newer Supabase projects do not grant table access to service_role automatically.
+grant usage on schema public to service_role;
+grant all privileges on all tables in schema public to service_role;
+grant all privileges on all sequences in schema public to service_role;
+
 alter table api_cache enable row level security;
 alter table sessions enable row level security;
 alter table feedback enable row level security;
