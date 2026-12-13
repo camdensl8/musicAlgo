@@ -125,8 +125,8 @@ describe("pipeline end to end", () => {
 
     // Keep the first card, toss the second, already know the third.
     const [k1, k2, k3] = s.round;
-    await recordVerdict(s, k1, "yes", store);
-    if (k2) await recordVerdict(s, k2, "no", store);
+    await recordVerdict(s, k1, "yes", store, true); // Trophy
+    if (k2) await recordVerdict(s, k2, "no", store, true); // Toss far
     if (k3) await recordVerdict(s, k3, "known", store);
     const k4 = s.round[3];
     if (k4) await recordVerdict(s, k4, "known_no", store);
@@ -147,6 +147,10 @@ describe("pipeline end to end", () => {
       expect((await store.knownKeys()).has(k4)).toBe(true); // and never comes back
     }
     expect(new Set(playlist.map((c) => c.key)).size).toBe(playlist.length);
+
+    // Trophy / Toss far are stored with double strength and remembered per artist.
+    expect(store.feedback.find((f) => f.songKey === k1)?.features?.strength).toBe(2);
+    expect(publicView(s).playlist[0]?.strong).toBe(true);
 
     // Known songs are remembered for next time.
     const known = await store.knownKeys();
@@ -185,5 +189,20 @@ describe("without Last.fm", () => {
     const artists = s.round.map((k) => s.enriched[k].artist);
     expect(artists.length).toBeGreaterThan(0);
     expect(artists).not.toContain("Marvin Gaye");
+  });
+});
+
+describe("recast with the same bait", () => {
+  it("skips every song the earlier cast showed", async () => {
+    const store = new MemoryStore();
+    const deps = { sources: fakeSources(), store, roundSize: 3, playlistSize: 5 };
+    let a = newSession("r1", "", [seed]);
+    for (let i = 0; i < 6 && a.stage !== "round"; i++) a = await advance(a, deps);
+    a.stage = "final";
+    for (let i = 0; i < 6 && a.stage !== "done"; i++) a = await advance(a, deps);
+    const shown = new Set([...a.round, ...a.playlist]);
+    let b = newSession("r2", a.prompt, a.seeds, { avoid: [...shown], recast: 1 });
+    for (let i = 0; i < 6 && b.stage !== "round"; i++) b = await advance(b, deps);
+    for (const k of Object.keys(b.enriched)) expect(shown.has(k)).toBe(false);
   });
 });

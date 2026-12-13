@@ -7,7 +7,7 @@ export interface FeedbackRow {
   artist: string;
   title: string;
   verdict: "yes" | "no" | "known"; // as stored in the database
-  features?: { genre: SparseVec; style: SparseVec; mood: SparseVec };
+  features?: { genre: SparseVec; style: SparseVec; mood: SparseVec; strength?: number }; // strength 2 = Trophy / Toss far
 }
 
 export interface EnGenre {

@@ -12,9 +12,11 @@ import type { ScoreBreakdown, SparseVec, StationProfile, TrackFeatures } from ".
 import { applyIdf, clamp, cosine, docFreq, isEmpty, merge, positive } from "./vectors";
 
 export interface Taste {
-  pos: SparseVec; // average of everything you have kept
-  neg: SparseVec; // average of everything you have tossed
+  pos: SparseVec; // average of everything you have kept (Trophies count double)
+  neg: SparseVec; // average of everything you have tossed (Toss far counts double)
   count: number;
+  favorArtists: Set<string>; // artists you have given a Trophy
+  avoidArtists: Set<string>; // artists you have tossed far
 }
 
 export interface ScoreContext {
@@ -233,9 +235,16 @@ export function scoreTrack(t: TrackFeatures, ctx: ScoreContext): ScoreBreakdown 
     const tv = merge(merge({}, t.genre), t.style);
     taste = clamp(cosine(tv, ctx.taste.pos) - cosine(tv, ctx.taste.neg), -1, 1);
   }
+  // Artist memory from Trophies and Toss-fars (works from the first answer, no minimum)
+  let artistNudge = 0;
+  if (ctx.taste?.favorArtists.has(artistKey)) {
+    artistNudge += 0.05;
+    reasons.push("from an artist you gave a trophy");
+  }
+  if (ctx.taste?.avoidArtists.has(artistKey)) artistNudge -= 0.15;
 
   const tacky = tackyPenalty(t, ctx);
-  let total = weights.attr * attr + weights.pers * pers + weights.co * co + weights.taste * taste - weights.tacky * tacky.k - eraPenalty;
+  let total = weights.attr * attr + weights.pers * pers + weights.co * co + weights.taste * taste - weights.tacky * tacky.k - eraPenalty + artistNudge;
 
   // "deep cuts" in the prompt: lean away from heavily played songs.
   if (p.obscurity !== 0 && t.listeners) {

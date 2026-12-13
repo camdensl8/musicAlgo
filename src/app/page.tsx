@@ -12,6 +12,7 @@ interface Card {
   preview?: string | null;
   cover?: string | null;
   verdict: Verdict | null;
+  strong?: boolean;
   why: string[];
 }
 interface Seed {
@@ -31,6 +32,8 @@ interface View {
   error?: string;
   progress: number;
   seeds: Seed[];
+  prompt?: string;
+  recast?: number;
   round: Card[];
   playlist: Card[];
 }
@@ -133,10 +136,11 @@ export default function Home() {
     });
   }, [pump]);
 
-  const cast = async (prompt: string, seeds: Seed[]) => {
+  const cast = async (prompt: string, seeds: Seed[], previousId?: string) => {
     setError(null);
+    stopAudio();
     try {
-      const v = await post<View>("/api/session/create", { prompt, seeds });
+      const v = await post<View>("/api/session/create", previousId ? { previousId } : { prompt, seeds });
       store.set(v.id);
       setView(v);
       setPhase("casting");
@@ -159,9 +163,30 @@ export default function Home() {
     }
   };
 
+  const [rigStart, setRigStart] = useState<{ prompt: string; seeds: Seed[] } | null>(null);
+
   const startOver = () => {
     stopAudio();
     store.set(null);
+    setView(null);
+    setError(null);
+    setRigStart(null);
+    setPhase("rig");
+  };
+
+  /** Same seeds and description, new water. */
+  const recastSame = () => {
+    if (!view) return;
+    setPhase("casting");
+    cast("", [], view.id);
+  };
+
+  /** Back to setup with the current bait filled in, to tweak it. */
+  const changeBait = () => {
+    if (!view) return;
+    stopAudio();
+    store.set(null);
+    setRigStart({ prompt: view.prompt ?? "", seeds: view.seeds });
     setView(null);
     setError(null);
     setPhase("rig");
@@ -170,25 +195,35 @@ export default function Home() {
   return (
     <main className="app">
       <div className="wordmark">musicAlgo</div>
-      {phase === "rig" && <Rig onCast={cast} error={error} />}
+      {phase === "rig" && <Rig key={rigStart ? "edit" : "new"} onCast={cast} error={error} initial={rigStart} />}
       {(phase === "casting" || phase === "reeling") && (
         <Bobber message={view?.message ?? "Rigging the line"} progress={view?.progress ?? 0.05} error={error} onReset={startOver} />
       )}
       {phase === "hand" && view && (
-        <Hand view={view} playing={playing} togglePlay={togglePlay} onReelIn={reelIn} onReset={startOver} />
+        <Hand view={view} playing={playing} togglePlay={togglePlay} onReelIn={reelIn} onRecast={recastSame} onChangeBait={changeBait} />
       )}
-      {phase === "catch" && view && <Catch view={view} playing={playing} togglePlay={togglePlay} onReset={startOver} />}
+      {phase === "catch" && view && (
+        <Catch view={view} playing={playing} togglePlay={togglePlay} onReset={startOver} onRecast={recastSame} onChangeBait={changeBait} />
+      )}
     </main>
   );
 }
 
 /* ------------------------------------------------------------------ setup */
 
-function Rig({ onCast, error }: { onCast: (prompt: string, seeds: Seed[]) => void; error: string | null }) {
-  const [prompt, setPrompt] = useState("");
+function Rig({
+  onCast,
+  error,
+  initial,
+}: {
+  onCast: (prompt: string, seeds: Seed[]) => void;
+  error: string | null;
+  initial: { prompt: string; seeds: Seed[] } | null;
+}) {
+  const [prompt, setPrompt] = useState(initial?.prompt ?? "");
   const [q, setQ] = useState("");
   const [results, setResults] = useState<Seed[]>([]);
-  const [seeds, setSeeds] = useState<Seed[]>([]);
+  const [seeds, setSeeds] = useState<Seed[]>(initial?.seeds ?? []);
   const [busy, setBusy] = useState(false);
   const [searchErr, setSearchErr] = useState<string | null>(null);
 
@@ -344,16 +379,18 @@ function Hand({
   playing,
   togglePlay,
   onReelIn,
-  onReset,
+  onRecast,
+  onChangeBait,
 }: {
   view: View;
   playing: string | null;
   togglePlay: (key: string, url?: string | null) => void;
   onReelIn: () => void;
-  onReset: () => void;
+  onRecast: () => void;
+  onChangeBait: () => void;
 }) {
   const [cards, setCards] = useState<Card[]>(view.round);
-  const [exiting, setExiting] = useState<Record<string, Verdict>>({});
+  const [exiting, setExiting] = useState<Record<string, string>>({}); // exit animation per card
   const [drag, setDrag] = useState<{ key: string; x: number; startX: number } | null>(null);
   const [bump, setBump] = useState(false);
   const [splashes, setSplashes] = useState<{ id: number; x: number; y: number }[]>([]);
@@ -366,8 +403,10 @@ function Hand({
   const kept = cards.filter((c) => c.verdict === "yes").length;
 
   const decide = useCallback(
-    (card: Card, verdict: Verdict, alsoBlock = false) => {
-      setExiting((e) => ({ ...e, [card.key]: verdict }));
+    (card: Card, verdict: Verdict, alsoBlock = false, strong = false) => {
+      const anim =
+        verdict === "yes" ? (strong ? "trophy" : "keep") : verdict === "no" ? (strong ? "tossfar" : "toss") : verdict === "known_no" ? "toss" : "known";
+      setExiting((e) => ({ ...e, [card.key]: anim }));
       setDrag(null);
       if (verdict === "no" || verdict === "known_no") {
         setTimeout(() => {
@@ -378,7 +417,7 @@ function Hand({
       }
       if (verdict === "yes") setTimeout(() => (setBump(true), setTimeout(() => setBump(false), 420)), 380);
       setTimeout(() => {
-        setCards((cs) => cs.map((c) => (c.key === card.key ? { ...c, verdict } : c)));
+        setCards((cs) => cs.map((c) => (c.key === card.key ? { ...c, verdict, strong } : c)));
         setExiting((e) => {
           const { [card.key]: _, ...rest } = e;
           return rest;
@@ -388,7 +427,7 @@ function Hand({
       queue.current = queue.current
         .then(async () => {
           if (alsoBlock) await post("/api/blocklist", { artist: card.artist });
-          await post("/api/session/verdict", { id: view.id, key: card.key, verdict });
+          await post("/api/session/verdict", { id: view.id, key: card.key, verdict, strong });
         })
         .catch(() => {});
       // Keep the music going if you were listening.
@@ -401,8 +440,8 @@ function Hand({
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (!active) return;
-      if (e.key === "ArrowRight") decide(active, "yes");
-      else if (e.key === "ArrowLeft") decide(active, "no");
+      if (e.key === "ArrowRight") decide(active, "yes", false, e.shiftKey);
+      else if (e.key === "ArrowLeft") decide(active, "no", false, e.shiftKey);
       else if (e.key === "ArrowDown") decide(active, "known");
       else if (e.key === "ArrowUp") decide(active, "known_no");
       else if (e.key === " ") {
@@ -417,7 +456,8 @@ function Hand({
 
   const allDone = !active && Object.keys(exiting).length === 0;
   const dx = drag && active && drag.key === active.key ? drag.x - drag.startX : 0;
-  const THRESH = 110;
+  const THRESH = 110; // drag this far to keep / toss
+  const STRONG = 250; // drag this far for a Trophy / Toss far
 
   const finish = async () => {
     await queue.current;
@@ -430,7 +470,7 @@ function Hand({
         <div className="table-top paper">
           Keep or toss
           <small>
-            {pending.length} {pending.length === 1 ? "card" : "cards"} left · drag right to keep, left to toss
+            {pending.length} {pending.length === 1 ? "card" : "cards"} left · drag right to keep, left to toss, farther for more
           </small>
         </div>
       )}
@@ -462,7 +502,7 @@ function Hand({
           return (
             <article
               key={c.key}
-              className={`card paper active ${drag && isActive ? "dragging" : ""} ${ex ? `exit-${ex === "yes" ? "keep" : ex === "no" || ex === "known_no" ? "toss" : "known"}` : ""}`}
+              className={`card paper active ${drag && isActive ? "dragging" : ""} ${ex ? `exit-${ex}` : ""}`}
               style={style}
               onPointerDown={(e) => {
                 if (!isActive || (e.target as HTMLElement).closest("button")) return;
@@ -472,18 +512,20 @@ function Hand({
               onPointerMove={(e) => drag && isActive && setDrag({ ...drag, x: e.clientX })}
               onPointerUp={() => {
                 if (!drag || !isActive) return;
-                if (dx > THRESH) decide(c, "yes");
+                if (dx > STRONG) decide(c, "yes", false, true);
+                else if (dx > THRESH) decide(c, "yes");
+                else if (dx < -STRONG) decide(c, "no", false, true);
                 else if (dx < -THRESH) decide(c, "no");
                 else setDrag(null);
               }}
               onPointerCancel={() => setDrag(null)}
               aria-label={`${c.title} by ${c.artist}`}
             >
-              <span className="stamp keep" style={{ opacity: Math.max(0, Math.min(1, dx / THRESH)) }}>
-                KEEP
+              <span className={`stamp keep ${dx > STRONG ? "strong" : ""}`} style={{ opacity: Math.max(0, Math.min(1, dx / THRESH)) }}>
+                {dx > STRONG ? "TROPHY" : "KEEP"}
               </span>
-              <span className="stamp toss" style={{ opacity: Math.max(0, Math.min(1, -dx / THRESH)) }}>
-                TOSS
+              <span className={`stamp toss ${dx < -STRONG ? "strong" : ""}`} style={{ opacity: Math.max(0, Math.min(1, -dx / THRESH)) }}>
+                {dx < -STRONG ? "TOSS FAR" : "TOSS"}
               </span>
               <CardFace
                 card={c}
@@ -501,9 +543,14 @@ function Hand({
 
       {active && (
         <div className="actions">
-          <button className="act toss" onClick={() => decide(active, "no")}>
-            Toss
-          </button>
+          <div className="act-pair">
+            <button className="act small tossfar" onClick={() => decide(active, "no", false, true)} title="Strong no: counts double, artist pushed down next time">
+              Toss far
+            </button>
+            <button className="act toss" onClick={() => decide(active, "no")}>
+              Toss
+            </button>
+          </div>
           <div className="act-pair">
             <button className="act known" onClick={() => decide(active, "known_no")} title="You know it and don't like it">
               Already threw back
@@ -512,9 +559,14 @@ function Hand({
               Already caught
             </button>
           </div>
-          <button className="act keep" onClick={() => decide(active, "yes")}>
-            Keep
-          </button>
+          <div className="act-pair">
+            <button className="act small trophy" onClick={() => decide(active, "yes", false, true)} title="Strong yes: counts double, artist boosted next time">
+              Trophy
+            </button>
+            <button className="act keep" onClick={() => decide(active, "yes")}>
+              Keep
+            </button>
+          </div>
         </div>
       )}
 
@@ -534,8 +586,11 @@ function Hand({
                 Reel it in
               </button>
             )}
-            <button className="btn btn-ghost" onClick={onReset}>
-              Recast
+            <button className="btn btn-ghost" onClick={onRecast}>
+              Recast, same bait
+            </button>
+            <button className="btn btn-ghost" onClick={onChangeBait}>
+              Change bait
             </button>
           </div>
         </div>
@@ -590,7 +645,21 @@ function CardFace({ card, playing, onPlay, onBlock }: { card: Card; playing: boo
 
 /* ------------------------------------------------------------------ the catch */
 
-function Catch({ view, playing, togglePlay, onReset }: { view: View; playing: string | null; togglePlay: (k: string, u?: string | null) => void; onReset: () => void }) {
+function Catch({
+  view,
+  playing,
+  togglePlay,
+  onReset,
+  onRecast,
+  onChangeBait,
+}: {
+  view: View;
+  playing: string | null;
+  togglePlay: (k: string, u?: string | null) => void;
+  onReset: () => void;
+  onRecast: () => void;
+  onChangeBait: () => void;
+}) {
   const [copied, setCopied] = useState(false);
   const list = view.playlist;
   const text = list.map((c) => `${c.artist} - ${c.title}`).join("\n");
@@ -617,7 +686,7 @@ function Catch({ view, playing, togglePlay, onReset }: { view: View; playing: st
 
   return (
     <section className="catch paper">
-      <h1>Your catch</h1>
+      <h1>Your catch{view.recast ? ` · recast ${view.recast}` : ""}</h1>
       <p className="sub" style={{ marginTop: 6 }}>
         {list.length} songs{view.seeds.length ? `, baited with ${view.seeds.map((s) => s.title).join(", ")}` : ""}.
       </p>
@@ -634,7 +703,7 @@ function Catch({ view, playing, togglePlay, onReset }: { view: View; playing: st
                 {c.why.length ? ` · ${c.why[0]}` : ""}
               </div>
             </div>
-            {c.verdict === "yes" && <span className="kept">KEPT</span>}
+            {c.verdict === "yes" && <span className={`kept ${c.strong ? "trophy" : ""}`}>{c.strong ? "TROPHY" : "KEPT"}</span>}
             {c.preview && (
               <button className="mini-play" onClick={() => togglePlay(c.key, c.preview)} aria-label={playing === c.key ? "Pause" : "Play preview"}>
                 {playing === c.key ? <PauseIcon /> : <PlayIcon />}
@@ -652,6 +721,14 @@ function Catch({ view, playing, togglePlay, onReset }: { view: View; playing: st
         </a>
         <button className="btn btn-ghost" onClick={downloadCsv}>
           Download CSV
+        </button>
+      </div>
+      <div className="btn-row" style={{ marginTop: 10 }}>
+        <button className="btn btn-primary" onClick={onRecast}>
+          Recast, same bait
+        </button>
+        <button className="btn btn-ghost" onClick={onChangeBait}>
+          Change bait
         </button>
         <button className="btn btn-ghost" onClick={onReset}>
           New cast

@@ -119,10 +119,13 @@ export interface SessionState {
   failed: string[];
   round: string[]; // keys shown in the yes/no round
   verdicts: Record<string, Verdict>;
+  strong?: Record<string, boolean>; // Trophy (strong keep) or Toss far (strong toss)
   playlist: string[];
   why: Record<string, string[]>; // short reasons shown on each card
   finalRequested: boolean;
   finalStartedAt?: number;
+  avoid?: string[]; // songs from earlier casts with the same bait (recast)
+  recast?: number; // how many times this bait has been recast
   error?: string;
   createdAt: number;
 }

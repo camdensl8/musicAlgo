@@ -31,9 +31,11 @@ const MAX_STUBS = 400;
 const MAX_PREFILTER_ARTISTS = 120;
 const FINAL_WAIT_MS = 60_000;
 
-export function newSession(id: string, prompt: string, seeds: TrackRef[]): SessionState {
+export function newSession(id: string, prompt: string, seeds: TrackRef[], opts: { avoid?: string[]; recast?: number } = {}): SessionState {
   return {
     id,
+    avoid: opts.avoid ?? [],
+    recast: opts.recast ?? 0,
     prompt,
     seeds: seeds.map((s) => ({ ...s, key: songKey(s.artist, s.title) })),
     stage: "resolve",
@@ -47,6 +49,7 @@ export function newSession(id: string, prompt: string, seeds: TrackRef[]): Sessi
     failed: [],
     round: [],
     verdicts: {},
+    strong: {},
     playlist: [],
     why: {},
     finalRequested: false,
@@ -106,7 +109,7 @@ async function stageResolve(s: SessionState, deps: Deps, timeLeft: () => number)
   // Top station styles (and prompt words) as Last.fm tags. Page 2+ skips the most-played radio staples.
   const styleTags = Object.entries(s.profile.style).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([t]) => t);
   for (const tag of [...new Set([...styleTags, ...prompt.terms.slice(0, 2)])]) {
-    tasks.push({ kind: "tagTop", tag, page: 2 });
+    tasks.push({ kind: "tagTop", tag, page: 2 + (s.recast ?? 0) }); // each recast fishes deeper in the charts
   }
   if (s.profile.en.length) tasks.push({ kind: "enGenres" });
   s.tasks = tasks;
@@ -119,6 +122,9 @@ async function stageResolve(s: SessionState, deps: Deps, timeLeft: () => number)
 async function stageCandidates(s: SessionState, deps: Deps, timeLeft: () => number) {
   const src = deps.sources;
   const known = await deps.store.knownKeys();
+  // Skip songs you tossed before and songs from earlier casts with this bait.
+  for (const f of await deps.store.allFeedback()) if (f.verdict === "no") known.add(f.songKey);
+  for (const k of s.avoid ?? []) known.add(k);
   const blocked = await deps.store.blockedArtists();
   const seedKeys = new Set(s.seeds.map((x) => x.key));
   const byKey = new Map(s.stubs.map((x) => [x.key, x]));
@@ -284,10 +290,12 @@ async function stageEnrich(s: SessionState, deps: Deps, timeLeft: () => number) 
 async function loadTaste(store: Store): Promise<Taste | undefined> {
   const rows = await store.allFeedback();
   const vec = (r: (typeof rows)[number]) => merge(merge({}, r.features?.genre ?? {}), r.features?.style ?? {});
-  const pos = rows.filter((r) => (r.verdict === "yes" || r.verdict === "known") && r.features).map(vec);
-  const neg = rows.filter((r) => r.verdict === "no" && r.features).map(vec);
+  const times = (r: (typeof rows)[number]) => (r.features?.strength === 2 ? 2 : 1);
+  const pos = rows.filter((r) => (r.verdict === "yes" || r.verdict === "known") && r.features).flatMap((r) => Array(times(r)).fill(vec(r)));
+  const neg = rows.filter((r) => r.verdict === "no" && r.features).flatMap((r) => Array(times(r)).fill(vec(r)));
+  const strongArtists = (v: string) => new Set(rows.filter((r) => r.verdict === v && r.features?.strength === 2).map((r) => normalizeName(r.artist)));
   if (pos.length + neg.length === 0) return undefined;
-  return { pos: mean(pos), neg: mean(neg), count: pos.length + neg.length };
+  return { pos: mean(pos), neg: mean(neg), count: pos.length + neg.length, favorArtists: strongArtists("yes"), avoidArtists: strongArtists("no") };
 }
 
 async function context(s: SessionState, deps: Deps, profile = s.profile!) {
@@ -319,7 +327,13 @@ async function stageFinal(s: SessionState, deps: Deps, now: () => number) {
     s.message = `Reeling in: ${s.queue.length} songs still on the line`;
     return;
   }
-  const pick = (...v: Verdict[]) => s.round.filter((k) => v.includes(s.verdicts[k])).map((k) => s.enriched[k]).filter(Boolean);
+  // Strong answers count twice in the averages.
+  const pick = (...v: Verdict[]) =>
+    s.round
+      .filter((k) => v.includes(s.verdicts[k]))
+      .flatMap((k) => (s.strong?.[k] ? [k, k] : [k]))
+      .map((k) => s.enriched[k])
+      .filter(Boolean);
   const kept = pick("yes");
   const tossed = pick("no", "known_no");
   // Songs you already know and like steer the station too, but stay out of the playlist.
@@ -335,7 +349,7 @@ async function stageFinal(s: SessionState, deps: Deps, now: () => number) {
   const scored = scorePool(pool, ctx, size);
   const fill = pickDiverse(scored, Math.max(0, size - kept.length), { exclude });
   for (const x of fill) s.why[x.t.key] = x.s.reasons.slice(0, 2);
-  s.playlist = [...kept.map((t) => t.key), ...fill.map((x) => x.t.key)];
+  s.playlist = [...new Set(kept.map((t) => t.key)), ...fill.map((x) => x.t.key)];
   s.profile = profile;
   s.stage = "done";
   s.message = `Your catch: ${s.playlist.length} songs`;
@@ -343,17 +357,19 @@ async function stageFinal(s: SessionState, deps: Deps, now: () => number) {
 
 /* ---------------- feedback from the keep/toss round ---------------- */
 
-export async function recordVerdict(s: SessionState, key: string, verdict: Verdict, store: Store) {
+export async function recordVerdict(s: SessionState, key: string, verdict: Verdict, store: Store, strong = false) {
   const t = s.enriched[key];
   if (!t || !s.round.includes(key)) throw new Error("That card is not in this round");
   s.verdicts[key] = verdict;
+  const isStrong = strong && (verdict === "yes" || verdict === "no");
+  (s.strong ??= {})[key] = isStrong;
   // "Already threw back" is stored as a dislike; "already caught" as a known song you like.
   await store.addFeedback(s.id, {
     songKey: key,
     artist: t.artist,
     title: t.title,
     verdict: verdict === "known_no" ? "no" : verdict,
-    features: { genre: t.genre, style: t.style, mood: t.mood },
+    features: { genre: t.genre, style: t.style, mood: t.mood, ...(isStrong ? { strength: 2 } : {}) },
   });
   if (verdict !== "no") await store.addKnown(key, t.artist, t.title);
 }
@@ -367,7 +383,7 @@ export function publicView(s: SessionState) {
   const card = (key: string) => {
     const t = s.enriched[key];
     if (!t) return null;
-    return { key, title: t.title, artist: t.artist, album: t.album, year: t.year, preview: t.preview, cover: t.cover, verdict: s.verdicts[key] ?? null, why: s.why?.[key] ?? [] };
+    return { key, title: t.title, artist: t.artist, album: t.album, year: t.year, preview: t.preview, cover: t.cover, verdict: s.verdicts[key] ?? null, strong: !!s.strong?.[key], why: s.why?.[key] ?? [] };
   };
   const progress =
     s.stage === "done" ? 1 : s.stage === "round" ? 0.75 : s.stage === "enrich" ? 0.4 + 0.35 * Math.min(1, Object.keys(s.enriched).length / 24) : s.stage === "prefilter" ? 0.3 : s.stage === "candidates" ? 0.15 : 0.05;
@@ -378,6 +394,8 @@ export function publicView(s: SessionState) {
     error: s.error,
     progress,
     seeds: s.seeds,
+    prompt: s.prompt,
+    recast: s.recast ?? 0,
     round: s.stage === "round" || s.stage === "final" || s.stage === "done" ? s.round.map(card).filter(Boolean) : [],
     playlist: s.stage === "done" ? s.playlist.map(card).filter(Boolean) : [],
     finalRequested: s.finalRequested,
